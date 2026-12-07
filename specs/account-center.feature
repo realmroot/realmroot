@@ -142,6 +142,13 @@ Feature: Account Center
     When I disconnect the Provider Connection
     Then its sign-in binding and external Resource authorizations are revoked together
 
+  @entrypoint:product-ui @journey:provider-connection-current-scopes @proof:unit
+  Scenario: Connecting a Provider requests only the scopes its Resource advertises now
+    Given a Provider Connector's external Resource stopped advertising a scope since its last synchronization
+    When I connect or update authorization for that Provider Connection
+    Then Realmroot synchronizes the Resource's scopes before starting the Provider authorization flow
+    And the Provider authorization request omits the scope that is no longer advertised
+
   @entrypoint:product-ui @journey:provider-connection-sign-in-linking @proof:unit
   Scenario: An existing Provider Connection can add sign-in
     Given I connected a Provider account for Agent access without enabling sign-in
