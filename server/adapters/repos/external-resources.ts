@@ -593,6 +593,7 @@ export function createExternalResourceRepository(db: Database): ExternalResource
 
     async approveAccessRequestWithEntitlements(entitlements, entitlementUpdates, requestId, decision, audit) {
       const statements = [
+        ...entitlements.map(endExpiredEquivalentEntitlement),
         ...entitlements.map((entitlement) => insertEntitlement(entitlement, requestId)),
         ...entitlementUpdates.map((update) =>
           db
@@ -614,9 +615,9 @@ export function createExternalResourceRepository(db: Database): ExternalResource
             .where(and(eq(agentAccessRequest.id, requestId), eq(agentAccessRequest.status, 'approved'))),
         ),
       ] as const
-      const results = await db.batch(
-        statements as unknown as [(typeof statements)[number], ...Array<(typeof statements)[number]>],
-      )
+      const results = (
+        await db.batch(statements as unknown as [(typeof statements)[number], ...Array<(typeof statements)[number]>])
+      ).slice(entitlements.length)
       const requestRows = results[entitlements.length + entitlementUpdates.length] as AgentAccessRequestRecord[]
       const inserted = results.slice(0, entitlements.length).flat() as ResourceScopeEntitlementRecord[]
       if (inserted.length !== entitlements.length) return 'entitlements_changed'
@@ -973,6 +974,25 @@ export function createExternalResourceRepository(db: Database): ExternalResource
       .set(input)
       .where(and(...conditions))
       .returning()
+  }
+
+  function endExpiredEquivalentEntitlement(input: ResourceScopeEntitlementRecord) {
+    return db
+      .update(resourceScopeEntitlement)
+      .set({ endedAt: input.createdAt, endReason: 'expired', updatedAt: input.createdAt })
+      .where(
+        and(
+          eq(resourceScopeEntitlement.agentIdentityId, input.agentIdentityId!),
+          eq(resourceScopeEntitlement.resourceServerId, input.resourceServerId),
+          input.connectionId
+            ? eq(resourceScopeEntitlement.connectionId, input.connectionId)
+            : isNull(resourceScopeEntitlement.connectionId),
+          eq(resourceScopeEntitlement.authorizationContextHash, input.authorizationContextHash),
+          eq(resourceScopeEntitlement.scope, input.scope),
+          isNull(resourceScopeEntitlement.endedAt),
+          lte(resourceScopeEntitlement.expiresAt, input.createdAt),
+        ),
+      )
   }
 
   function insertEntitlement(input: ResourceScopeEntitlementRecord, requestId: string) {

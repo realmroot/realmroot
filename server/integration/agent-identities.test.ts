@@ -8,6 +8,7 @@ import {
   agentIdentity,
   agentIdentityBinding,
   approvalRequest,
+  resourceScopeEntitlement,
 } from '@server/db/schema'
 import { agentGovernanceAuditRecord } from '@server/usecases/agent-audit'
 import {
@@ -1054,6 +1055,67 @@ describe('Agent identity enrollment over real D1', () => {
         harness.agentTokenSigner,
       ),
     ).rejects.toMatchObject({ status: 400 })
+  })
+
+  it('approves a new request after the same limited permission expired [spec: agent-identity/agent-resource-reapproval-after-expiry]', async () => {
+    const seeded = await seedAgent(harness, userId, 'expired')
+    const intent = await createIntent(harness, userId, { name: 'Expired Agent', protocolAgentId: seeded.agentId })
+    const approved = await approveIntent(harness, ownerCookie, intent.id)
+    const active = await harness.deps.agentIdentities.findActiveBindingByProtocolAgent(seeded.agentId)
+    if (!active) throw new Error('Approved Agent identity binding was not persisted.')
+    const principal = {
+      issuer: approved.agent.issuer,
+      subject: approved.agent.subject,
+      identityId: approved.agent.id,
+      protocolAgentId: seeded.agentId,
+      hostId: seeded.hostId,
+      identity: active.identity,
+      binding: active.binding,
+    }
+    const authorizationDetails = [
+      { type: 'realmroot_authority', authority: 'organization', id: platformOrganizationId },
+    ]
+    const requestAndApprove = async (body: Record<string, unknown>) => {
+      const request = await createAccessRequest(
+        harness.deps,
+        {
+          resourceServerId: realmrootResourceServerId,
+          scopes: ['applications:read', 'applications:write'],
+          authorizationDetails,
+          reason: 'Manage applications',
+        },
+        principal,
+        'http://localhost',
+      )
+      return harness.request(`/api/account/access-requests/${request.id}/decision`, {
+        method: 'PUT',
+        headers: jsonHeaders(ownerCookie),
+        body: JSON.stringify({ decision: 'approve', authorizationDetails, ...body }),
+      })
+    }
+
+    const first = await requestAndApprove({ mode: 'until', expiresAt: new Date(Date.now() + 86_400_000).toISOString() })
+    expect(first.status, await first.clone().text()).toBe(200)
+    const expiredAt = new Date(Date.now() - 1000)
+    await harness.db
+      .update(resourceScopeEntitlement)
+      .set({ expiresAt: expiredAt })
+      .where(eq(resourceScopeEntitlement.agentIdentityId, approved.agent.id))
+
+    const second = await requestAndApprove({ mode: 'persistent' })
+    expect(second.status, await second.clone().text()).toBe(200)
+    const entitlements = await harness.db
+      .select()
+      .from(resourceScopeEntitlement)
+      .where(eq(resourceScopeEntitlement.agentIdentityId, approved.agent.id))
+    expect(entitlements.filter((entitlement) => entitlement.endedAt === null)).toEqual([
+      expect.objectContaining({ scope: 'applications:read', mode: 'persistent', expiresAt: null }),
+      expect.objectContaining({ scope: 'applications:write', mode: 'persistent', expiresAt: null }),
+    ])
+    expect(entitlements.filter((entitlement) => entitlement.endedAt !== null)).toEqual([
+      expect.objectContaining({ scope: 'applications:read', endReason: 'expired' }),
+      expect.objectContaining({ scope: 'applications:write', endReason: 'expired' }),
+    ])
   })
 })
 
