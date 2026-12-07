@@ -38,6 +38,7 @@ import {
   type AuthorizationDetail,
   authorizationDetailCatalogSchema,
   authorizationDetailsSchema,
+  describesStoredDetail,
 } from '@shared/api/authorization-details'
 import type {
   CreateAgentAccessRequest,
@@ -506,20 +507,24 @@ async function accountScopesForAuthorizationDetails(
   agentIdentityId: string,
   authorizationDetails: AuthorizationDetail[],
 ) {
-  const requested = new Set(authorizationDetails.map(canonicalJson))
-  const grantedByDetail = new Map<string, string[] | undefined>()
+  const grantedByDetail = new Map<number, string[] | undefined>()
   for (let page = 1; ; page += 1) {
     const catalog = await readResourceCatalog(deps, resource, connection, agentIdentityId, {
       limit: 100,
       offset: (page - 1) * 100,
     })
     for (const item of catalog.items) {
-      const key = canonicalJson(item.authorizationDetail)
-      if (requested.has(key)) grantedByDetail.set(key, item.grantedScopes)
+      authorizationDetails.forEach((detail, index) => {
+        if (describesStoredDetail(item.authorizationDetail, detail)) grantedByDetail.set(index, item.grantedScopes)
+      })
     }
-    if (grantedByDetail.size === requested.size || catalog.pagination.page >= catalog.pagination.totalPages) break
+    if (
+      grantedByDetail.size === authorizationDetails.length ||
+      catalog.pagination.page >= catalog.pagination.totalPages
+    )
+      break
   }
-  if (grantedByDetail.size !== requested.size) return []
+  if (grantedByDetail.size !== authorizationDetails.length) return []
   const contextual = [...grantedByDetail.values()]
   if (contextual.some((scopes) => scopes === undefined)) return null
   const [first = [], ...rest] = contextual as string[][]
@@ -951,19 +956,20 @@ export async function createAgentAccessRequest(
       })
     : null
   if (!requiresAccountConnection(resource)) validateResourceRequestedScopes(resource, input.scopes)
-  const authorizationDetails = accessRequestAuthorizationDetails(resource, input.authorizationDetails ?? [])
-  const concreteAuthorizationDetails = authorizationDetails.filter(
-    (detail) => !resource.authorizationDetails.some((template) => canonicalJson(template) === canonicalJson(detail)),
+  const requestedAuthorizationDetails = accessRequestAuthorizationDetails(resource, input.authorizationDetails ?? [])
+  const isTemplate = (detail: AuthorizationDetail) =>
+    resource.authorizationDetails.some((template) => canonicalJson(template) === canonicalJson(detail))
+  const concreteAuthorizationDetails = await resolveRequestedAuthorizationDetails(
+    deps,
+    resource,
+    connection?.status === 'active' ? connection : null,
+    requestedAuthorizationDetails.filter((detail) => !isTemplate(detail)),
+    identity,
   )
-  if (concreteAuthorizationDetails.length > 0) {
-    await resolveRequestedAuthorizationDetails(
-      deps,
-      resource,
-      connection?.status === 'active' ? connection : null,
-      concreteAuthorizationDetails,
-      identity,
-    )
-  }
+  let nextConcrete = 0
+  const authorizationDetails = requestedAuthorizationDetails.map((detail) =>
+    isTemplate(detail) ? detail : concreteAuthorizationDetails[nextConcrete++]!,
+  )
   const scopes = [...new Set(input.scopes)].sort()
   const now = new Date()
   const reusableAccountScopes = requiresAccountConnection(resource)
@@ -1005,7 +1011,7 @@ export async function createAgentAccessRequest(
       entitlement.connectionId === (connection?.id ?? null) &&
       entitlement.resourceServerId === resource.id &&
       (reusableAccountScopes === null || reusableAccountScopes.includes(entitlement.scope)) &&
-      exactAuthorizationDetails(entitlement.authorizationDetails, authorizationDetails),
+      currentDetailsDescribeStored(authorizationDetails, entitlement.authorizationDetails),
   )
   const approvedEntitlements = scopes.flatMap((scope) => {
     const entitlement = reusableEntitlements.find((candidate) => candidate.scope === scope)
@@ -1266,7 +1272,7 @@ async function resolveApprovalAuthorizationDetail(
       limit: 100,
       offset: (page - 1) * 100,
     })
-    const match = catalog.items.find((item) => exactAuthorizationDetails([item.authorizationDetail], [detail]))
+    const match = catalog.items.find((item) => describesStoredDetail(item.authorizationDetail, detail))
     if (match) {
       return {
         name: match.display.label,
@@ -1516,7 +1522,7 @@ export async function decideAgentAccessRequest(
     (entitlement) =>
       entitlement.resourceServerId === request.resourceId &&
       entitlement.connectionId === connectionId &&
-      exactAuthorizationDetails(entitlement.authorizationDetails, authorizationDetails),
+      currentDetailsDescribeStored(authorizationDetails, entitlement.authorizationDetails),
   )
   const entitlements: ResourceScopeEntitlementRecord[] = []
   const entitlementUpdates: Array<{
@@ -1790,7 +1796,7 @@ export async function issueTargetAccessToken(
     request.authorizationDetails.map((detail) => detail.type),
     'Token exchange response',
   )
-  if (!exactAuthorizationDetails(issuedAuthorizationDetails, request.authorizationDetails)) {
+  if (!currentDetailsDescribeStored(issuedAuthorizationDetails, request.authorizationDetails)) {
     throw unauthorized('Target authorization server issued different authorization details.')
   }
   const leaseId = deps.ids.generate()
@@ -2129,15 +2135,13 @@ async function readAuthorizationDetailCatalog(
   )
   const items = catalog.items.map((item) => {
     const connectionAuthorized = connection.authorizationDetails.some((detail) =>
-      exactAuthorizationDetails([detail], [item.authorizationDetail]),
+      describesStoredDetail(item.authorizationDetail, detail),
     )
     const grantedScopes = new Set(item.grantedScopes ?? connection.grantedScopes)
     const authorizedScopes = new Set(
       entitlements
         .filter((entitlement) =>
-          entitlement.authorizationDetails.some((detail) =>
-            exactAuthorizationDetails([detail], [item.authorizationDetail]),
-          ),
+          entitlement.authorizationDetails.some((detail) => describesStoredDetail(item.authorizationDetail, detail)),
         )
         .map((entitlement) => entitlement.scope)
         .filter((scope) => grantedScopes.has(scope)),
@@ -2251,9 +2255,7 @@ async function readResourceCatalog(
         ...new Set(
           entitlements
             .filter((entitlement) =>
-              entitlement.authorizationDetails.some((detail) =>
-                exactAuthorizationDetails([detail], [authorizationDetail]),
-              ),
+              entitlement.authorizationDetails.some((detail) => sameStoredDetail(detail, authorizationDetail)),
             )
             .map((entitlement) => entitlement.scope),
         ),
@@ -2287,7 +2289,7 @@ async function activeResourceScopes(
         .filter(
           (entitlement) =>
             entitlement.resourceServerId === resourceServerId &&
-            exactAuthorizationDetails(entitlement.authorizationDetails, authorizationDetails),
+            sameStoredDetails(entitlement.authorizationDetails, authorizationDetails),
         )
         .map((entitlement) => entitlement.scope),
     ),
@@ -2309,7 +2311,7 @@ async function activeContextEntitlements(
       (entitlement) =>
         entitlement.resourceServerId === context.resourceServerId &&
         entitlement.connectionId === context.connectionId &&
-        exactAuthorizationDetails(entitlement.authorizationDetails, context.authorizationDetails),
+        sameStoredDetails(entitlement.authorizationDetails, context.authorizationDetails),
     )
     .sort((left, right) => left.scope.localeCompare(right.scope))
 }
@@ -2514,14 +2516,21 @@ async function resolveRequestedAuthorizationDetails(
     for (const item of catalog.items) available.push(item.authorizationDetail)
     if (catalog.pagination.page >= catalog.pagination.totalPages) break
   }
-  if (
-    !authorizationDetails.every((detail) =>
-      available.some((candidate) => exactAuthorizationDetails([candidate], [detail])),
-    )
-  ) {
+  const resolved = authorizationDetails.map((detail) => {
+    const exact = available.find((candidate) => canonicalJson(candidate) === canonicalJson(detail))
+    if (exact) return exact
+    // A detail stored before the authorization server enriched it names the current entry.
+    const current = available.filter((candidate) => describesStoredDetail(candidate, detail))
+    return current.length === 1 ? current[0]! : null
+  })
+  if (resolved.some((detail) => detail === null)) {
     throw invalidAuthorizationDetails('Authorization detail is not available through this Resource Server connection.')
   }
-  return authorizationDetails
+  const current = resolved as AuthorizationDetail[]
+  if (hasDuplicateAuthorizationDetails(current)) {
+    throw invalidAuthorizationDetails('Authorization details contain duplicate entries.')
+  }
+  return current
 }
 
 async function serviceResourceFallbackAuthorization(
@@ -2653,7 +2662,7 @@ async function refreshConnectionToken(
             credential.authorizationDetails.map((detail) => detail.type),
             'OAuth refresh response',
           )
-    if (!exactAuthorizationDetails(authorizationDetails, credential.authorizationDetails)) {
+    if (!currentDetailsDescribeStored(authorizationDetails, credential.authorizationDetails)) {
       throw unauthorized('Target authorization server changed authorization details during refresh.')
     }
     const refreshedAt = new Date()
@@ -3130,9 +3139,30 @@ function assertAuthorizationDetailsSubset(
 }
 
 function isAuthorizationDetailsSubset(requested: AuthorizationDetail[], allowed: AuthorizationDetail[]) {
-  const remaining = allowed.map(canonicalJson)
-  for (const detail of requested.map(canonicalJson)) {
-    const index = remaining.indexOf(detail)
+  const remaining = [...allowed]
+  for (const detail of requested) {
+    const index = remaining.findIndex((candidate) => sameStoredDetail(candidate, detail))
+    if (index === -1) return false
+    remaining.splice(index, 1)
+  }
+  return true
+}
+
+/** Two stored concrete details name the same Context when either is an enriched form of the other. */
+function sameStoredDetail(left: AuthorizationDetail, right: AuthorizationDetail) {
+  return describesStoredDetail(left, right) || describesStoredDetail(right, left)
+}
+
+function sameStoredDetails(left: AuthorizationDetail[], right: AuthorizationDetail[]) {
+  return left.length === right.length && isAuthorizationDetailsSubset(left, right)
+}
+
+/** Each stored detail is described by a distinct current detail from the authorization server or request. */
+function currentDetailsDescribeStored(current: AuthorizationDetail[], stored: AuthorizationDetail[]) {
+  if (current.length !== stored.length) return false
+  const remaining = [...current]
+  for (const detail of stored) {
+    const index = remaining.findIndex((candidate) => describesStoredDetail(candidate, detail))
     if (index === -1) return false
     remaining.splice(index, 1)
   }

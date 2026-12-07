@@ -253,6 +253,22 @@ describe('Agent resource access approval', () => {
     )
   })
 
+  it('[spec: agent-identity/external-resource-enriched-authorization-details] approves a Context the provider enriched after the account connected', async () => {
+    const enriched = { type: 'project', project_id: 'project-1', actions: ['read'], identifier: 'project-1' }
+    api.getAgentResourceApproval.mockResolvedValue({ ...request, authorizationDetails: [enriched] })
+
+    render(<ResourceAccessApproval />)
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Authorize' }))
+    await waitFor(() =>
+      expect(api.decideAgentResourceApproval).toHaveBeenCalledWith('request-1', 'approval token', {
+        decision: 'approve',
+        mode: 'once',
+        authorizationDetails: [enriched],
+      }),
+    )
+  })
+
   it('loads every catalog page before presenting generic authorization details', async () => {
     api.getAgentResourceApproval.mockResolvedValue({
       ...request,

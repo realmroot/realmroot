@@ -3228,6 +3228,110 @@ describe('external API resource authorization', () => {
     await expect(issue()).resolves.toMatchObject({ authorizationDetails: legacyAuthorizationDetails })
   })
 
+  it('[spec: agent-identity/external-resource-enriched-authorization-details] keeps a grant when the authorization server adds members to its Context', async () => {
+    const deps = createTestDeps()
+    authorizationDeps(deps)
+    const stored = { type: 'project_access', project_id: 'project-1', actions: ['read'] }
+    const enriched = { ...stored, identifier: 'project-1' }
+    const rarResource = { ...resource(), authorizationDetails: [{ type: 'project_access', actions: ['read'] }] }
+    const grant = { ...grantRecord(), authorizationDetails: [stored] }
+    const credentialScopes = ['openid', 'offline_access', 'authorization-details:read', 'projects:read']
+    const connection = connectionWithCredential(
+      { ...connectionRecord(), grantedScopes: credentialScopes, authorizationDetails: [stored] },
+      { grantedScopes: credentialScopes, authorizationDetails: [stored], credentialExpiresAt: new Date(0) },
+    )
+    vi.mocked(deps.authorization.findResource).mockResolvedValue(rarResource)
+    vi.mocked(deps.agentIdentities.findIdentity).mockResolvedValue(identityAggregate())
+    vi.mocked(deps.externalResources.listActiveEntitlementsByAgent).mockResolvedValue([grant])
+    vi.mocked(deps.externalResources.listPendingAccessRequestsByAgent).mockResolvedValue([])
+    vi.mocked(deps.externalResources.findEntitlement).mockResolvedValue(grant)
+    vi.mocked(deps.externalResources.findConnection).mockResolvedValue(connection)
+    vi.mocked(deps.externalResources.findConnectionByOwnerResource).mockResolvedValue(connection)
+    vi.mocked(deps.externalResources.createTokenLease).mockImplementation(async (record) => record)
+    vi.mocked(deps.externalResources.consumeAccessRequest).mockResolvedValue(true)
+    vi.mocked(deps.connectors.findById).mockResolvedValue(
+      connectorRecord({
+        providerMetadata: {
+          ...metadata(),
+          authorization_details_types_supported: ['project_access'],
+          authorization_details_catalog_endpoint: 'https://projects.example.com/authorization-details',
+          authorization_details_catalog_scope: 'authorization-details:read',
+        },
+      }),
+    )
+    let current: AuthorizationDetail = enriched
+    const openApiFetch = vi.mocked(deps.externalHttp.fetch).getMockImplementation()!
+    vi.mocked(deps.externalHttp.fetch).mockImplementation(async (outbound) => {
+      if (outbound.url === rarResource.resourceUrl || outbound.url === 'https://projects.example.com/openapi.json') {
+        return openApiFetch(outbound)
+      }
+      if (outbound.url.startsWith('https://projects.example.com/authorization-details?')) {
+        return Response.json({
+          items: [
+            { authorizationDetail: current, grantedScopes: ['projects:read'], display: { label: 'Project One' } },
+          ],
+          pagination: { page: 1, pageSize: 100, totalItems: 1, totalPages: 1 },
+        })
+      }
+      const form = new URLSearchParams(await outbound.text())
+      if (form.get('grant_type') === 'refresh_token') {
+        return Response.json({
+          access_token: 'refreshed-subject-token',
+          refresh_token: 'rotated-refresh-token',
+          token_type: 'Bearer',
+          expires_in: 300,
+          authorization_details: [current],
+        })
+      }
+      if (form.get('grant_type') === 'urn:ietf:params:oauth:grant-type:jwt-bearer') {
+        return Response.json({ access_token: 'actor-token', token_type: 'Bearer', expires_in: 300 })
+      }
+      return Response.json({
+        access_token: 'target-token',
+        token_type: 'DPoP',
+        expires_in: 300,
+        scope: 'projects:read',
+        authorization_details: [current],
+      })
+    })
+
+    await expect(
+      listAgentAuthorizationDetailCatalog(deps, 'resource-1', principal(), { limit: 100, offset: 0 }),
+    ).resolves.toMatchObject({
+      items: [
+        {
+          authorizationDetail: enriched,
+          accountAuthorizationStatus: 'authorized',
+          authorizedScopes: ['projects:read'],
+        },
+      ],
+    })
+    const requested = await createAgentAccessRequest(
+      deps,
+      { resourceId: 'resource-1', scopes: ['projects:read'], authorizationDetails: [stored] },
+      principal(),
+      'https://auth.example.com',
+    )
+    expect(requested).toMatchObject({ status: 'approved', authorizationDetails: [enriched] })
+    const approved = vi.mocked(deps.externalResources.createAccessRequestWithAudit).mock.calls[0]![0]
+    expect(approved.approvedEntitlements).toEqual([{ scope: 'projects:read', entitlementId: grant.id }])
+    vi.mocked(deps.externalResources.findAccessRequest).mockResolvedValue(approved)
+
+    const issue = async () =>
+      issueTargetAccessToken(
+        deps,
+        approved.id,
+        await createDpopProof('https://projects.example.com/token'),
+        'https://auth.example.com/api/agent/access-requests/request-1/credentials',
+        principal(),
+        { issuer: principal().issuer, sign: vi.fn().mockResolvedValue('agent-assertion') },
+      )
+    await expect(issue()).resolves.toMatchObject({ scopes: ['projects:read'], authorizationDetails: [enriched] })
+
+    current = { ...enriched, actions: ['write'] }
+    await expect(issue()).rejects.toThrow('changed authorization details during refresh')
+  })
+
   it('revokes active target token leases [spec: agent-identity/agent-resource-revocation]', async () => {
     const deps = createTestDeps()
     authorizationDeps(deps)
