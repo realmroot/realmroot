@@ -1247,7 +1247,12 @@ async function resolveAccessRequestApproval(deps: Deps, request: AccessRequest):
   ])
   if (!identity) throw notFound('Agent identity was not found.')
   if (!resource) throw notFound('API resource was not found.')
-  const authorizationDetail = await resolveApprovalAuthorizationDetail(deps, resource, record)
+  const authorizationDetail = await resolveApprovalAuthorizationDetail(
+    deps,
+    resource,
+    record,
+    identity.identity.ownerUserId,
+  )
   return {
     ...request,
     authorizationDetails: record.authorizationDetails,
@@ -1264,6 +1269,7 @@ async function resolveApprovalAuthorizationDetail(
   deps: Deps,
   resourceServer: NonNullable<Awaited<ReturnType<Deps['authorization']['findResource']>>>,
   request: AgentAccessRequestRecord,
+  agentOwnerUserId: string,
 ) {
   const detail = request.authorizationDetails[0]
   if (!detail) return null
@@ -1278,16 +1284,54 @@ async function resolveApprovalAuthorizationDetail(
   if (resourceServer.authorizationDetails.some((template) => canonicalJson(template) === canonicalJson(detail))) {
     return null
   }
-  if (isContextIdentifierDetail(detail)) return resolveApprovalContextIdentifier(deps, resourceServer, request, detail)
+  if (isContextIdentifierDetail(detail))
+    return resolveApprovalContextIdentifier(deps, resourceServer, request, agentOwnerUserId, detail)
   if (!request.connectionId) return null
   const connection = await deps.externalResources.findConnection(request.connectionId)
   if (!connection || connection.status !== 'active') throw notFound('Active resource account connection was not found.')
+  const display = await findApprovalCatalogDisplay(deps, resourceServer, connection, request.agentIdentityId, (item) =>
+    describesStoredDetail(item, detail),
+  )
+  if (!display) throw notFound('Authorization detail was not found.')
+  return display
+}
+
+async function resolveApprovalContextIdentifier(
+  deps: Deps,
+  resourceServer: NonNullable<Awaited<ReturnType<Deps['authorization']['findResource']>>>,
+  request: AgentAccessRequestRecord,
+  agentOwnerUserId: string,
+  detail: ContextIdentifierDetail,
+) {
+  const connection = request.connectionId
+    ? await deps.externalResources.findConnection(request.connectionId)
+    : await deps.externalResources.findConnectionByOwnerResource({
+        resourceId: resourceServer.id,
+        ownerUserId: agentOwnerUserId,
+        ownerOrganizationId: null,
+      })
+  const display =
+    connection?.status === 'active'
+      ? await findApprovalCatalogDisplay(deps, resourceServer, connection, request.agentIdentityId, (item) =>
+          describesStoredDetail(item, detail),
+        )
+      : null
+  return display ?? { name: detail.identifier, description: null, metadata: { identifier: detail.identifier } }
+}
+
+async function findApprovalCatalogDisplay(
+  deps: Deps,
+  resourceServer: NonNullable<Awaited<ReturnType<Deps['authorization']['findResource']>>>,
+  connection: ProviderResourceAuthorizationRecord,
+  agentIdentityId: string,
+  matches: (detail: AuthorizationDetail) => boolean,
+) {
   for (let page = 1; ; page += 1) {
-    const catalog = await readResourceCatalog(deps, resourceServer, connection, request.agentIdentityId, {
+    const catalog = await readResourceCatalog(deps, resourceServer, connection, agentIdentityId, {
       limit: 100,
       offset: (page - 1) * 100,
     })
-    const match = catalog.items.find((item) => describesStoredDetail(item.authorizationDetail, detail))
+    const match = catalog.items.find((item) => matches(item.authorizationDetail))
     if (match) {
       return {
         name: match.display.label,
@@ -1295,44 +1339,8 @@ async function resolveApprovalAuthorizationDetail(
         metadata: match.display.metadata ?? {},
       }
     }
-    if (catalog.pagination.page >= catalog.pagination.totalPages) break
+    if (catalog.pagination.page >= catalog.pagination.totalPages) return null
   }
-  throw notFound('Authorization detail was not found.')
-}
-
-async function resolveApprovalContextIdentifier(
-  deps: Deps,
-  resourceServer: NonNullable<Awaited<ReturnType<Deps['authorization']['findResource']>>>,
-  request: AgentAccessRequestRecord,
-  detail: ContextIdentifierDetail,
-) {
-  const identity = await deps.agentIdentities.findIdentity(request.agentIdentityId)
-  if (!identity) throw notFound('Agent identity was not found.')
-  const connection = request.connectionId
-    ? await deps.externalResources.findConnection(request.connectionId)
-    : await deps.externalResources.findConnectionByOwnerResource({
-        resourceId: resourceServer.id,
-        ownerUserId: identity.identity.ownerUserId,
-        ownerOrganizationId: null,
-      })
-  if (connection?.status === 'active') {
-    for (let page = 1; ; page += 1) {
-      const catalog = await readResourceCatalog(deps, resourceServer, connection, request.agentIdentityId, {
-        limit: 100,
-        offset: (page - 1) * 100,
-      })
-      const match = catalog.items.find((item) => describesStoredDetail(item.authorizationDetail, detail))
-      if (match) {
-        return {
-          name: match.display.label,
-          description: match.display.description ?? null,
-          metadata: match.display.metadata ?? {},
-        }
-      }
-      if (catalog.pagination.page >= catalog.pagination.totalPages) break
-    }
-  }
-  return { name: detail.identifier, description: null, metadata: { identifier: detail.identifier } }
 }
 
 export async function getControllerAccessRequestByToken(deps: Deps, token: string, actorUserId: string) {
