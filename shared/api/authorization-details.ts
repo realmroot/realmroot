@@ -37,6 +37,21 @@ export const authorizationDetailCatalogSchema = z
 
 export type AuthorizationDetail = z.infer<typeof authorizationDetailSchema>
 export type AuthorizationDetailCatalogItem = z.infer<typeof authorizationDetailCatalogItemSchema>
+export type ContextIdentifierDetail = AuthorizationDetail & { identifier: string }
+
+/**
+ * An RFC 9396 detail that names a Context only by its type and opaque `identifier`.
+ * The external authorization server resolves it into a Context that carries the same identifier.
+ */
+export function isContextIdentifierDetail(detail: AuthorizationDetail): detail is ContextIdentifierDetail {
+  const keys = Object.keys(detail)
+  return (
+    keys.length === 2 &&
+    keys.includes('identifier') &&
+    typeof detail.identifier === 'string' &&
+    detail.identifier.trim().length > 0
+  )
+}
 
 /**
  * RFC 9396 lets an authorization server enrich the details it returns. A stored detail still

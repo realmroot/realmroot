@@ -23,6 +23,13 @@ export function createResourceConnectionRoutes(canonicalOrigin?: string) {
     }
 
     const connection = await completeResourceConnectionIntent(getDeps(c), callback, origin)
+    if (connection.outcome === 'context_not_granted') {
+      const redirect = new URL(connectionApprovalPath(connection.returnTo), origin)
+      redirect.searchParams.set('resource_connection', 'failed')
+      redirect.searchParams.set('error', connection.error)
+      redirect.searchParams.set('error_description', connection.errorDescription)
+      return c.redirect(redirect.toString())
+    }
     if (connection.returnTo === 'access-approval') {
       return c.redirect(`${origin}/agent/access`)
     }

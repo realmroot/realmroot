@@ -504,6 +504,68 @@ describe('external API resource authorization', () => {
     ).rejects.toThrow('deleted while completing the connection')
   })
 
+  it('[spec: agent-identity/external-resource-uncovered-context-request] fails a connection that does not return the requested Context identifier', async () => {
+    const deps = createTestDeps()
+    authorizationDeps(deps)
+    vi.mocked(deps.authorization.findResource).mockResolvedValue({
+      ...resource(),
+      authorizationDetails: [{ type: 'project_access', actions: ['read'] }],
+    })
+    vi.mocked(deps.connectors.findById).mockResolvedValue(
+      connectorRecord({
+        resourceProviderMetadata: { ...metadata(), authorization_details_types_supported: ['project_access'] },
+      }),
+    )
+    let intent: ResourceConnectionIntentRecord | null = null
+    vi.mocked(deps.externalResources.createConnectionIntent).mockImplementation(async (record) => {
+      intent = record
+      return record
+    })
+    vi.mocked(deps.externalResources.consumeConnectionIntent).mockImplementation(async () => intent)
+    const requested = [{ type: 'project_access', identifier: 'project-2' }]
+    const started = await createResourceConnectionIntent(
+      deps,
+      'resource-1',
+      {
+        owner: { type: 'user' },
+        scopes: ['projects:read'],
+        authorizationDetails: requested,
+        returnTo: 'access-approval',
+      },
+      'user-1',
+      'https://auth.example.com',
+    )
+    expect(JSON.parse(new URL(started.authorizationUrl).searchParams.get('authorization_details')!)).toEqual(requested)
+    let granted = [{ type: 'project_access', identifier: 'project-1', actions: ['read'] }]
+    vi.mocked(deps.externalHttp.fetch).mockImplementation(async (request) => {
+      if (request.url.endsWith('/token')) {
+        return Response.json({
+          access_token: 'access',
+          refresh_token: 'refresh',
+          token_type: 'Bearer',
+          scope: 'openid offline_access projects:read',
+          authorization_details: granted,
+        })
+      }
+      return Response.json({ sub: 'target-user-1', name: 'Project Owner' })
+    })
+
+    await expect(
+      completeResourceConnectionIntent(deps, { state: 'state', code: 'code' }, 'https://auth.example.com'),
+    ).resolves.toEqual({
+      outcome: 'context_not_granted',
+      returnTo: 'access-approval',
+      error: 'invalid_authorization_details',
+      errorDescription: 'The authorization server did not grant the requested Context "project-2".',
+    })
+    expect(deps.externalResources.createResourceAuthorization).not.toHaveBeenCalled()
+
+    granted = [...granted, { type: 'project_access', identifier: 'project-2', actions: ['read'] }]
+    await expect(
+      completeResourceConnectionIntent(deps, { state: 'state', code: 'code' }, 'https://auth.example.com'),
+    ).resolves.toMatchObject({ outcome: 'connected', returnTo: 'access-approval', authorizationDetails: granted })
+  })
+
   it('[spec: agent-identity/adapter-external-resource-authorization] requests an advertised OIDC profile for the connection label', async () => {
     const deps = createTestDeps()
     authorizationDeps(deps)
@@ -1595,6 +1657,78 @@ describe('external API resource authorization', () => {
       }),
       expect.anything(),
     )
+  })
+
+  it(`accepts a Context named only by type and identifier at the request boundary
+      [spec: agent-identity/external-resource-uncovered-context-request]`, async () => {
+    const deps = createTestDeps()
+    authorizationDeps(deps)
+    const connected = { type: 'project_access', identifier: 'project-1', actions: ['read'] }
+    const connection = { ...connectionRecord(), authorizationDetails: [connected] }
+    vi.mocked(deps.authorization.findResource).mockResolvedValue({
+      ...resource(),
+      authorizationDetails: [{ type: 'project_access', actions: ['read'] }],
+    })
+    vi.mocked(deps.agentIdentities.findIdentity).mockResolvedValue(identityAggregate())
+    vi.mocked(deps.externalResources.findConnectionByOwnerResource).mockResolvedValue(connection)
+    vi.mocked(deps.externalResources.findConnection).mockResolvedValue(connection)
+    vi.mocked(deps.externalResources.listActiveEntitlementsByAgent).mockResolvedValue([])
+    vi.mocked(deps.externalResources.listPendingAccessRequestsByAgent).mockResolvedValue([])
+    const request = (authorizationDetails: AuthorizationDetail[]) =>
+      createAgentAccessRequest(
+        deps,
+        { resourceId: 'resource-1', scopes: ['projects:read'], authorizationDetails },
+        principal(),
+        'https://auth.example.com',
+      )
+
+    await expect(request([{ type: 'project_access', identifier: 'project-1' }])).resolves.toMatchObject({
+      status: 'pending',
+      authorizationDetails: [connected],
+    })
+    const uncovered = await request([{ type: 'project_access', identifier: 'project-2' }])
+    expect(uncovered).toMatchObject({
+      status: 'pending',
+      authorizationDetails: [{ type: 'project_access', identifier: 'project-2' }],
+    })
+    const stored = vi.mocked(deps.externalResources.createAccessRequestWithAudit).mock.calls.at(-1)![0]
+    vi.mocked(deps.externalResources.findAccessRequestByApprovalTokenHash).mockResolvedValue(stored)
+    vi.mocked(deps.externalResources.findAccessRequest).mockResolvedValue(stored)
+    await expect(getAccountAccessRequestByToken(deps, 'approval-token', 'user-1')).resolves.toMatchObject({
+      authorizationDetail: { name: 'project-2', description: null, metadata: { identifier: 'project-2' } },
+    })
+
+    const returned = { type: 'project_access', identifier: 'project-2', actions: ['read'], name: 'Project Two' }
+    vi.mocked(deps.externalResources.findAccessRequest).mockResolvedValue({ ...stored, connectionId: null })
+    vi.mocked(deps.externalResources.findConnectionByOwnerResource).mockResolvedValue({
+      ...connection,
+      authorizationDetails: [connected, returned],
+    })
+    await expect(getAccountAccessRequestByToken(deps, 'approval-token', 'user-1')).resolves.toMatchObject({
+      authorizationDetail: { name: 'Project Two', metadata: { name: 'Project Two' } },
+    })
+    vi.mocked(deps.externalResources.findConnectionByOwnerResource).mockResolvedValue(null)
+    await expect(getAccountAccessRequestByToken(deps, 'approval-token', 'user-1')).resolves.toMatchObject({
+      authorizationDetail: { name: 'project-2' },
+    })
+    vi.mocked(deps.externalResources.findConnectionByOwnerResource).mockResolvedValue(connection)
+
+    await expect(request([{ type: 'unknown_context', identifier: 'project-2' }])).rejects.toMatchObject({
+      error: 'invalid_authorization_details',
+    })
+    await expect(request([{ type: 'project_access', identifier: '' }])).rejects.toMatchObject({
+      error: 'invalid_authorization_details',
+    })
+    await expect(request([connected, { type: 'project_access', identifier: 'project-1' }])).rejects.toMatchObject({
+      error: 'invalid_authorization_details',
+    })
+
+    vi.mocked(deps.externalResources.findConnectionByOwnerResource).mockResolvedValue(null)
+    await expect(request([{ type: 'project_access', identifier: 'project-2' }])).resolves.toMatchObject({
+      connectionId: null,
+      authorizationDetails: [{ type: 'project_access', identifier: 'project-2' }],
+    })
+    await expect(request([connected])).rejects.toMatchObject({ error: 'invalid_authorization_details' })
   })
 
   it('keeps a generic Context requirement when an account is already connected', async () => {

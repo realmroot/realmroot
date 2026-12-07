@@ -34,6 +34,7 @@ import {
   baseURL,
   createHarness,
   createUser,
+  resourceOpenApiFetch as describedResourceFetch,
   type Harness,
   platformOrganizationId,
   realmrootResourceServerId,
@@ -1117,6 +1118,175 @@ describe('Agent identity enrollment over real D1', () => {
       expect.objectContaining({ scope: 'applications:write', endReason: 'expired' }),
     ])
   })
+  it(`adds an uncovered Context through one approval and binds the returned Context
+      [spec: agent-identity/external-resource-uncovered-context-request]`, async () => {
+    const seeded = await seedAgent(harness, userId, 'uncovered')
+    const intent = await createIntent(harness, userId, { name: 'Context Agent', protocolAgentId: seeded.agentId })
+    const approved = await approveIntent(harness, ownerCookie, intent.id)
+    const active = await harness.deps.agentIdentities.findActiveBindingByProtocolAgent(seeded.agentId)
+    if (!active) throw new Error('Approved Agent identity binding was not persisted.')
+    const principal = {
+      issuer: approved.agent.issuer,
+      subject: approved.agent.subject,
+      identityId: approved.agent.id,
+      protocolAgentId: seeded.agentId,
+      hostId: seeded.hostId,
+      identity: active.identity,
+      binding: active.binding,
+    }
+    const authorizationServer = fakeContextAuthorizationServer()
+    harness.deps.externalHttp.fetch = authorizationServer.fetch
+    const connector = await harness.deps.connectors.create(contextConnector())
+    const created = await harness.request('/api/resource-servers', {
+      method: 'POST',
+      headers: jsonHeaders(adminCookie),
+      body: JSON.stringify({
+        identifier: 'context-projects-api',
+        resourceUrl: 'https://projects.example.com/api',
+        authorizationModel: 'external',
+        connectorId: connector.id,
+        ownerOrganizationId: platformOrganizationId,
+        authorizationDetails: [{ type: 'project_access', actions: ['read'] }],
+      }),
+    })
+    expect(created.status, await created.clone().text()).toBe(201)
+    const resource = (await created.json()) as { id: string }
+
+    // The controller connects an account that covers only project-1.
+    const connect = await harness.request('/api/account/account-connections', {
+      method: 'POST',
+      headers: jsonHeaders(ownerCookie),
+      body: JSON.stringify({
+        context: 'resource',
+        apiResourceId: resource.id,
+        owner: { type: 'user' },
+        scopes: ['projects:read'],
+      }),
+    })
+    expect(connect.status, await connect.clone().text()).toBe(201)
+    authorizationServer.grant(['project-1'])
+    await completeConnection(harness, ((await connect.json()) as { authorizationUrl: string }).authorizationUrl)
+
+    const requestContext = (identifier: string) =>
+      createAccessRequest(
+        harness.deps,
+        {
+          resourceServerId: resource.id,
+          scopes: ['projects:read'],
+          authorizationDetails: [{ type: 'project_access', identifier }],
+          reason: 'Read the project',
+        },
+        principal,
+        'http://localhost',
+      )
+    // An identifier a connected Context already carries is a request for that Context.
+    await expect(requestContext('project-1')).resolves.toMatchObject({
+      status: 'pending',
+      authorizationDetails: [authorizationServer.detail('project-1')],
+    })
+
+    const accessRequest = await requestContext('project-2')
+    expect(accessRequest).toMatchObject({
+      status: 'pending',
+      authorizationDetails: [{ type: 'project_access', identifier: 'project-2' }],
+    })
+    const approvalToken = new URLSearchParams(new URL(accessRequest.interaction.url!).hash.slice(1)).get('token')!
+    const approval = await harness.request(`/api/account/access-requests?approvalToken=${approvalToken}`, {
+      headers: { cookie: ownerCookie },
+    })
+    expect(approval.status, await approval.clone().text()).toBe(200)
+    await expect(approval.json()).resolves.toMatchObject({
+      items: [{ authorizationDetail: { name: 'project-2' }, authorizationDetails: [{ identifier: 'project-2' }] }],
+    })
+    const connections = await harness.request(`/api/account/account-connections?approvalToken=${approvalToken}`, {
+      headers: { cookie: ownerCookie },
+    })
+    await expect(connections.json()).resolves.toMatchObject({ items: [{ scopes: [] }] })
+
+    const startReauthorization = async () => {
+      const response = await harness.request('/api/account/account-connections', {
+        method: 'POST',
+        headers: jsonHeaders(ownerCookie),
+        body: JSON.stringify({ context: 'access-request', accessRequestId: accessRequest.id, approvalToken }),
+      })
+      expect(response.status, await response.clone().text()).toBe(201)
+      const { authorizationUrl } = (await response.json()) as { authorizationUrl: string }
+      expect(JSON.parse(new URL(authorizationUrl).searchParams.get('authorization_details')!)).toEqual([
+        { type: 'project_access', identifier: 'project-2' },
+      ])
+      return authorizationUrl
+    }
+
+    // An authorization server that does not return the identifier fails the approval and grants nothing.
+    authorizationServer.grant(['project-1'])
+    const refused = await completeConnection(harness, await startReauthorization())
+    expect(refused.pathname).toBe('/agent/access')
+    expect(Object.fromEntries(refused.searchParams)).toEqual({
+      resource_connection: 'failed',
+      error: 'invalid_authorization_details',
+      error_description: 'The authorization server did not grant the requested Context "project-2".',
+    })
+    const prematureApproval = await harness.request(`/api/account/access-requests/${accessRequest.id}/decision`, {
+      method: 'PUT',
+      headers: jsonHeaders(ownerCookie),
+      body: JSON.stringify({
+        decision: 'approve',
+        mode: 'persistent',
+        approvalToken,
+        authorizationDetails: [authorizationServer.detail('project-2')],
+      }),
+    })
+    expect(prematureApproval.status).toBe(400)
+
+    authorizationServer.grant(['project-1', 'project-2'])
+    const returned = await completeConnection(harness, await startReauthorization())
+    expect(returned.toString()).toBe('http://localhost/agent/access')
+    const resolved = await harness.request(`/api/account/access-requests?approvalToken=${approvalToken}`, {
+      headers: { cookie: ownerCookie },
+    })
+    await expect(resolved.json()).resolves.toMatchObject({
+      items: [{ status: 'pending', authorizationDetail: { name: 'Project project-2' } }],
+    })
+
+    const bareIdentifier = await harness.request(`/api/account/access-requests/${accessRequest.id}/decision`, {
+      method: 'PUT',
+      headers: jsonHeaders(ownerCookie),
+      body: JSON.stringify({
+        decision: 'approve',
+        mode: 'persistent',
+        approvalToken,
+        authorizationDetails: [{ type: 'project_access', identifier: 'project-2' }],
+      }),
+    })
+    expect(bareIdentifier.status).toBe(400)
+
+    const decision = await harness.request(`/api/account/access-requests/${accessRequest.id}/decision`, {
+      method: 'PUT',
+      headers: jsonHeaders(ownerCookie),
+      body: JSON.stringify({
+        decision: 'approve',
+        mode: 'persistent',
+        approvalToken,
+        authorizationDetails: [authorizationServer.detail('project-2')],
+      }),
+    })
+    expect(decision.status, await decision.clone().text()).toBe(200)
+    await expect(decision.json()).resolves.toMatchObject({
+      status: 'approved',
+      authorizationDetails: [authorizationServer.detail('project-2')],
+    })
+    const entitlements = await harness.db
+      .select()
+      .from(resourceScopeEntitlement)
+      .where(eq(resourceScopeEntitlement.agentIdentityId, approved.agent.id))
+    expect(entitlements).toEqual([
+      expect.objectContaining({
+        scope: 'projects:read',
+        authorizationDetails: [authorizationServer.detail('project-2')],
+        endedAt: null,
+      }),
+    ])
+  })
 })
 
 function resourceOpenApiFetch(resourceUrl: string, scope: string) {
@@ -1201,6 +1371,104 @@ async function approveIntent(harness: Harness, cookie: string, intentId: string)
       status: string
     }
   }
+}
+
+async function completeConnection(harness: Harness, authorizationUrl: string) {
+  const state = new URL(authorizationUrl).searchParams.get('state')!
+  const callback = await harness.request(`/oauth/account-connection/callback?state=${state}&code=context-code`)
+  expect(callback.status, await callback.clone().text()).toBe(302)
+  return new URL(callback.headers.get('location')!)
+}
+
+/** An external authorization server that echoes each requested Context `identifier` it grants. */
+function fakeContextAuthorizationServer() {
+  let granted: string[] = []
+  const detail = (identifier: string) => ({
+    type: 'project_access',
+    identifier,
+    actions: ['read'],
+    project_name: `Project ${identifier}`,
+  })
+  const fetch = async (request: Request) => {
+    const url = new URL(request.url)
+    if (url.pathname === '/.well-known/oauth-protected-resource/api') {
+      return Response.json({
+        resource: 'https://projects.example.com/api',
+        authorization_servers: ['https://projects.example.com'],
+        scopes_supported: ['projects:read'],
+      })
+    }
+    if (url.pathname === '/token') {
+      return Response.json({
+        access_token: `access-${granted.join('-')}`,
+        refresh_token: 'refresh-context',
+        token_type: 'Bearer',
+        expires_in: 3600,
+        scope: 'openid offline_access projects:read',
+        authorization_details: granted.map(detail),
+      })
+    }
+    if (url.pathname === '/userinfo') return Response.json({ sub: 'project-user', name: 'Project User' })
+    return describedResourceFetch(request)
+  }
+  return {
+    fetch,
+    detail,
+    grant(identifiers: string[]) {
+      granted = identifiers
+    },
+  }
+}
+
+function contextConnector() {
+  const now = new Date()
+  const metadata = {
+    grant_types_supported: [
+      'authorization_code',
+      'refresh_token',
+      'urn:ietf:params:oauth:grant-type:jwt-bearer',
+      'urn:ietf:params:oauth:grant-type:token-exchange',
+    ],
+    dpop_signing_alg_values_supported: ['ES256'],
+    authorization_details_types_supported: ['project_access'],
+  }
+  return {
+    id: 'connector-context-projects',
+    slug: 'context-projects',
+    providerType: 'generic_oauth',
+    providerId: 'context-projects',
+    displayName: 'Context Projects',
+    enabled: true,
+    authenticationEnabled: false,
+    clientId: 'context-projects-client',
+    clientSecret: 'context-projects-secret',
+    clientSecretContext: null,
+    issuer: 'https://projects.example.com',
+    authorizationEndpoint: 'https://projects.example.com/authorize',
+    tokenEndpoint: 'https://projects.example.com/token',
+    userInfoEndpoint: 'https://projects.example.com/userinfo',
+    jwksEndpoint: 'https://projects.example.com/jwks',
+    registrationEndpoint: null,
+    revocationEndpoint: 'https://projects.example.com/revoke',
+    registrationMode: 'manual',
+    registrationAccessToken: null,
+    registrationAccessTokenContext: null,
+    scopes: ['openid', 'offline_access', 'projects:read'],
+    attributeMapping: null,
+    providerMetadata: metadata,
+    resourceAuthorizationEnabled: true,
+    resourceClientId: 'context-projects-client',
+    resourceClientSecret: 'context-projects-secret',
+    resourceIssuer: 'https://projects.example.com',
+    resourceAuthorizationEndpoint: 'https://projects.example.com/authorize',
+    resourceTokenEndpoint: 'https://projects.example.com/token',
+    resourceUserInfoEndpoint: 'https://projects.example.com/userinfo',
+    resourceJwksEndpoint: 'https://projects.example.com/jwks',
+    resourceRevocationEndpoint: 'https://projects.example.com/revoke',
+    resourceProviderMetadata: metadata,
+    createdAt: now,
+    updatedAt: now,
+  } satisfies Parameters<Harness['deps']['connectors']['create']>[0]
 }
 
 function jsonHeaders(cookie: string) {
