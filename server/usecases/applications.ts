@@ -14,6 +14,7 @@ import {
 import type { Deps } from '@server/usecases/deps'
 import type { ApplicationAggregate, ApplicationAuthorizationRecord, ClientSecretRecord } from '@server/usecases/ports'
 import { matchesAnyRegisteredUri } from '@server/usecases/registered-uri-patterns'
+import { userEffectiveResourceScopes } from '@server/usecases/resource-scope-entitlements'
 import { requirePlatformOrganization } from '@server/usecases/system-resources'
 import {
   type ApplicationResponse,
@@ -382,6 +383,17 @@ export async function loadConsentRequest(
       const resourceScopeDescriptions = new Map(
         resource?.scopeRegistry?.scopes.map((scope) => [scope.value, scope.description] as const) ?? [],
       )
+      const heldScopes = resource
+        ? new Set(
+            await userEffectiveResourceScopes(
+              deps,
+              user.id,
+              resource,
+              new Date(),
+              consentTenantOrganizationId(application, resource, input.authorizationParams),
+            ),
+          )
+        : null
       const existingConsent = await deps.applications.findConsent(application.id, user.id, resource?.id ?? null)
       const previouslyApproved = new Set(existingConsent?.scopes ?? [])
       const addedScopes = targetRequestedScopes.filter((scope) => !previouslyApproved.has(scope))
@@ -393,6 +405,8 @@ export async function loadConsentRequest(
         requestedPermissions: targetRequestedScopes.map((scope) => ({
           value: scope,
           description: oidcScopeDescription(scope) ?? resourceScopeDescriptions.get(scope) ?? null,
+          available:
+            !heldScopes || (application.oidcScopes as readonly string[]).includes(scope) || heldScopes.has(scope),
         })),
         addedScopes,
         previouslyApprovedScopes: targetRequestedScopes.filter((scope) => previouslyApproved.has(scope)),
@@ -444,6 +458,20 @@ export async function loadConsentRequest(
     authorizationContexts,
     state: input.state ?? null,
   }
+}
+
+// Mirrors the tenant that token issuance resolves for the same authorization request.
+function consentTenantOrganizationId(
+  application: ApplicationAggregate,
+  resource: NonNullable<Awaited<ReturnType<typeof resolveRequestedResource>>>,
+  authorizationParams: URLSearchParams | Record<string, string> | undefined,
+) {
+  const reference = authorizationParameterValues(authorizationParams, 'ba_ref')[0]
+  if (reference?.startsWith('user:')) return null
+  if (reference) return reference.startsWith('organization:') ? reference.slice('organization:'.length) : reference
+  if (application.visibility === 'private') return application.ownerOrganizationId
+  if (resource.visibility === 'private') return resource.ownerOrganizationId
+  return null
 }
 
 async function listOAuthAuthorizationContexts(

@@ -311,6 +311,7 @@ export const consentRequestQuerySchema = z.object({
 const consentPermissionSchema = z.object({
   value: z.string(),
   description: z.string().nullable(),
+  available: z.boolean(),
 })
 
 const existingConsentSchema = z

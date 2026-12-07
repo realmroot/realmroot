@@ -83,8 +83,12 @@ const consentResponse = {
   resourceServerId: null,
   requestedScopes: ['openid', 'profile'],
   requestedPermissions: [
-    { value: 'openid', description: 'Confirm your identity with Realmroot.' },
-    { value: 'profile', description: 'Share your name, profile image, and basic account details.' },
+    { value: 'openid', description: 'Confirm your identity with Realmroot.', available: true },
+    {
+      value: 'profile',
+      description: 'Share your name, profile image, and basic account details.',
+      available: true,
+    },
   ],
   addedScopes: ['openid', 'profile'],
   previouslyApprovedScopes: [],
@@ -321,6 +325,36 @@ describe('ConsentPage error and fallback paths', () => {
     expect(screen.getByRole('link', { name: 'Terms' }).getAttribute('href')).toBe('/terms')
     expect(screen.getByText('custom:read')).toBeTruthy()
     expect(screen.queryByText('client.example.com')).toBeNull()
+  })
+
+  it('marks requested permissions the account cannot delegate [spec: hosted-auth/consent-unavailable-scopes]', async () => {
+    vi.spyOn(window, 'fetch').mockImplementation((input) => {
+      const url = String(input)
+      if (url.startsWith('/api/configz')) return Promise.resolve(jsonResponse(configz))
+      return Promise.resolve(
+        jsonResponse({
+          ...consentResponse,
+          requestedScopes: ['items:read', 'items:write'],
+          requestedPermissions: [
+            { value: 'items:read', description: 'Read items', available: true },
+            { value: 'items:write', description: null, available: false },
+          ],
+          addedScopes: ['items:read', 'items:write'],
+        }),
+      )
+    })
+
+    render(<ConsentPage />)
+
+    const unavailable = (await screen.findByText('items:write')).closest('li')!
+    expect(unavailable.className).toContain('consentPermissionUnavailable')
+    expect(unavailable.textContent).toContain('Not available to your account')
+    expect(screen.getByText('items:read').closest('li')!.textContent).not.toContain('Not available to your account')
+    expect(
+      screen.getByText(
+        'Your account does not hold 1 of these permissions in this Context, so the application will not receive them.',
+      ),
+    ).toBeTruthy()
   })
 
   it('shows a load error when the consent request cannot be fetched', async () => {

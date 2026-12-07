@@ -39,6 +39,15 @@ Feature: Hosted authentication
     Then the access token contains both scopes
     But consent does not create a direct grant or Role assignment
 
+  @entrypoint:product-ui @journey:consent-unavailable-scopes @proof:unit
+  Scenario: Consent shows requested scopes the user cannot delegate as unavailable
+    Given an application requests an assigned scope from a visible Resource Server
+    And I do not hold that scope in the selected authorization Context
+    When I review the consent request
+    Then the scope is listed as not available to my account
+    And the page says the application will not receive it
+    And scopes I hold are listed as requested
+
   @entrypoint:product-ui @journey:public-sign-in @proof:unit
   Scenario: Hosted sign-in renders enabled methods
     When I open /auth/sign-in
