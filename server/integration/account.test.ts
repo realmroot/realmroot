@@ -617,7 +617,7 @@ describe('account self-service over real D1', () => {
     await harness.db.insert(identityProviderConnector).values({
       id: 'connector-provider',
       slug: 'provider',
-      providerType: 'social',
+      providerType: 'generic_oauth',
       providerId: 'provider',
       displayName: 'Provider',
       enabled: true,
@@ -632,6 +632,15 @@ describe('account self-service over real D1', () => {
       resourceJwksEndpoint: 'https://adapter.example.com/oauth/provider/jwks',
       resourceRevocationEndpoint: 'https://adapter.example.com/oauth/provider/revoke',
       resourceRegistrationMode: 'manual',
+      resourceProviderMetadata: {
+        grant_types_supported: [
+          'authorization_code',
+          'refresh_token',
+          'urn:ietf:params:oauth:grant-type:jwt-bearer',
+          'urn:ietf:params:oauth:grant-type:token-exchange',
+        ],
+        dpop_signing_alg_values_supported: ['ES256'],
+      },
       createdAt: now,
       updatedAt: now,
     })
@@ -660,6 +669,27 @@ describe('account self-service over real D1', () => {
       createdAt: now,
       updatedAt: now,
     })
+
+    harness.deps.externalHttp.fetch = async (request: Request) => {
+      if (request.url === 'https://adapter.example.com/.well-known/oauth-protected-resource/provider') {
+        return Response.json({
+          resource: 'https://adapter.example.com/provider',
+          authorization_servers: ['https://adapter.example.com/oauth/provider'],
+          scopes_supported: ['provider:read'],
+        })
+      }
+      if (request.url === 'https://adapter.example.com/provider') {
+        return new Response(null, { headers: { link: '</openapi.json>; rel="service-desc"' } })
+      }
+      if (request.url === 'https://adapter.example.com/openapi.json') {
+        return Response.json({
+          openapi: '3.1.0',
+          info: { title: 'Provider API', version: '1.0.0' },
+          paths: { '/items': { get: { security: [{ oauth: ['provider:read'] }], responses: {} } } },
+        })
+      }
+      return new Response(null, { status: 404 })
+    }
 
     const response = await harness.request('/api/account/provider-connection-intents', {
       method: 'POST',

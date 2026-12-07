@@ -641,9 +641,8 @@ export async function createProviderConnectionIntent(
   if (resources.length > 1) {
     throw badRequest('Provider Connector has more than one account connection authority.')
   }
-  const resource = resources[0]!
-  const scopes = resource.scopeRegistry?.scopes.map((scope) => scope.value) ?? []
-  if (scopes.length === 0) throw badRequest('Provider account connection authority does not declare any scopes.')
+  const resource = await refreshResourceScopeRegistry(deps, resources[0]!.id)
+  const scopes = resource.scopeRegistry!.scopes.map((scope) => scope.value)
   const intent = await createResourceConnectionIntent(
     deps,
     resource.id,

@@ -606,7 +606,7 @@ describe('external API resource authorization', () => {
     }
     vi.mocked(deps.connectors.findById).mockResolvedValue(connectorRecord({ resourceRegistrationMode: 'manual' }))
     vi.mocked(deps.authorization.listEnabledResources).mockResolvedValue([external])
-    vi.mocked(deps.authorization.findResource).mockResolvedValue(external)
+    mockProviderConnectionDiscovery(deps, external, resourceScopeValues)
     vi.mocked(deps.externalResources.createConnectionIntent).mockImplementation(async (intent) => intent)
     const signer = { issuer: 'https://auth.example.com/api/auth', sign: vi.fn(async () => 'signed-request-object') }
 
@@ -628,6 +628,22 @@ describe('external API resource authorization', () => {
         scopes: expect.arrayContaining(resourceScopeValues),
       }),
     )
+  })
+
+  it('[spec: account-center/provider-connection-current-scopes] requests only the scopes the Resource advertises now', async () => {
+    const deps = createTestDeps()
+    authorizationDeps(deps)
+    mockProviderConnectionDiscovery(deps, resource(), ['projects:read', 'projects:write'])
+    vi.mocked(deps.connectors.findById).mockResolvedValue(connectorRecord({ resourceRegistrationMode: 'manual' }))
+    vi.mocked(deps.externalResources.createConnectionIntent).mockImplementation(async (intent) => intent)
+
+    await createProviderConnectionIntent(deps, 'connector-1', 'user-1', 'https://auth.example.com')
+
+    const requested = vi.mocked(deps.externalResources.createConnectionIntent).mock.calls[0]![0].scopes
+    expect(requested.filter((scope) => scope !== 'openid' && scope !== 'offline_access')).toEqual([
+      'projects:read',
+      'projects:write',
+    ])
   })
 
   it('rejects an unavailable or ambiguous Provider connection authority', async () => {
@@ -657,17 +673,11 @@ describe('external API resource authorization', () => {
       createProviderConnectionIntent(deps, 'connector-1', 'user-1', 'https://auth.example.com'),
     ).rejects.toThrow('more than one account connection authority')
 
-    vi.mocked(deps.authorization.listEnabledResources).mockResolvedValue([
-      { ...external, scopeRegistry: { ...external.scopeRegistry!, scopes: [] } },
-    ])
+    vi.mocked(deps.authorization.listEnabledResources).mockResolvedValue([external])
+    mockProviderConnectionDiscovery(deps, external, [])
     await expect(
       createProviderConnectionIntent(deps, 'connector-1', 'user-1', 'https://auth.example.com'),
-    ).rejects.toThrow('does not declare any scopes')
-
-    vi.mocked(deps.authorization.listEnabledResources).mockResolvedValue([{ ...external, scopeRegistry: null }])
-    await expect(
-      createProviderConnectionIntent(deps, 'connector-1', 'user-1', 'https://auth.example.com'),
-    ).rejects.toThrow('does not declare any scopes')
+    ).rejects.toThrow('must advertise at least one valid scope')
   })
 
   it('[spec: account-center/provider-connections] derives Provider capabilities only from enabled Agent resources', async () => {
@@ -6962,6 +6972,33 @@ function mockResourceOpenApi(deps: ReturnType<typeof createTestDeps>, resourceUr
       })
     }
     return new Response(null, { status: 404 })
+  })
+}
+
+function mockProviderConnectionDiscovery(
+  deps: ReturnType<typeof createTestDeps>,
+  initial: ApiResourceResponse,
+  scopes: string[],
+) {
+  let current = initial
+  vi.mocked(deps.authorization.findResource).mockImplementation(async () => current)
+  vi.mocked(deps.authorization.replaceResourceDiscovery).mockImplementation(async (_id, discovery) => {
+    current = { ...current, ...discovery }
+    return true
+  })
+  mockResourceOpenApi(deps, initial.resourceUrl, scopes)
+  const contractFetch = vi.mocked(deps.externalHttp.fetch).getMockImplementation()!
+  vi.mocked(deps.externalHttp.fetch).mockImplementation(async (request) => {
+    if (request.url === protectedResourceMetadataUrl(initial.resourceUrl)) {
+      return Response.json({
+        resource: initial.resourceUrl,
+        authorization_servers: ['https://projects.example.com'],
+        scopes_supported: scopes,
+      })
+    }
+    const response = await contractFetch(request)
+    if (request.url !== new URL('/openapi.json', initial.resourceUrl).toString()) return response
+    return Response.json({ ...((await response.json()) as object), info: { title: 'Projects API', version: '1.0.0' } })
   })
 }
 
