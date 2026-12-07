@@ -621,6 +621,15 @@ Feature: Agent identity and delegated API authorization
       And a denied request cannot issue a target token
       And an incomplete approval URL shows only a recovery state without inactive authorization controls
 
+    @entrypoint:product-ui @journey:agent-resource-reapproval-after-expiry @proof:integration
+    Scenario: A controller approves a new request after the Agent's limited permission expired
+      Given an Agent held limited permission for scopes in a Context
+      And that permission expired
+      When the Agent requests the same scopes in the same Context
+      And the controller approves the request
+      Then the approval succeeds and the Agent holds the scopes again
+      And the expired permission is recorded as ended by expiry
+
     @entrypoint:product-ui @journey:agent-resource-approval-sign-in @proof:unit
     Scenario: A signed-out controller signs in without losing the Agent approval
       Given an Agent resource access request is pending
