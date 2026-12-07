@@ -189,6 +189,7 @@ export function ConsentPage() {
                         {authorization.resourceUrl ? <small>{authorization.resourceUrl}</small> : null}
                       </header>
                       <ConsentPermissions authorization={authorization} headingId={`${headingId}-permissions`} />
+                      <UnavailablePermissionsNote authorization={authorization} />
                     </section>
                   )
                 })}
@@ -333,6 +334,19 @@ function ConsentPermissions({ authorization, headingId }: { authorization: Conse
   )
 }
 
+function UnavailablePermissionsNote({ authorization }: { authorization: ConsentAuthorization }) {
+  const count = authorization.requestedPermissions.filter((permission) => permission.available === false).length
+  if (count === 0) return null
+  return (
+    <Status tone="warning">
+      {tt(
+        'Your account does not hold {{count}} of these permissions in this Context, so the application will not receive them.',
+        { count },
+      )}
+    </Status>
+  )
+}
+
 function PermissionHeading({ count, id, title }: { count: string; id: string; title: string }) {
   return (
     <div className="consentPermissionsHeader">
@@ -346,9 +360,23 @@ function PermissionTable({ permissions }: { permissions: ConsentRequestResponse[
   return (
     <ul className="consentPermissionTable" aria-label={tt('Requested permissions')}>
       {permissions.map((permission) => (
-        <li className="consentPermissionRow" key={permission.value}>
+        <li
+          className={
+            permission.available === false
+              ? 'consentPermissionRow consentPermissionUnavailable'
+              : 'consentPermissionRow'
+          }
+          key={permission.value}
+        >
           <code>{permission.value}</code>
-          {permission.description ? <span>{tt(permission.description)}</span> : null}
+          {permission.description || permission.available === false ? (
+            <span>
+              {permission.description ? tt(permission.description) : null}
+              {permission.available === false ? (
+                <small className="consentPermissionUnavailableLabel">{tt('Not available to your account')}</small>
+              ) : null}
+            </span>
+          ) : null}
         </li>
       ))}
     </ul>

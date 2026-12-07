@@ -70,7 +70,9 @@ function setup() {
     findResource: vi.fn().mockResolvedValue(resource),
     findResourceByResourceUrl: vi.fn().mockResolvedValue(resource),
     findMemberByOrganizationUser: vi.fn().mockResolvedValue({ id: 'member-1' }),
-    listUserMemberships: vi.fn().mockResolvedValue([{ organizationId: 'org-1' }]),
+    listUserMemberships: vi.fn().mockResolvedValue([{ organizationId: 'org-1', roles: ['member'] }]),
+    listActiveUserScopeEntitlements: vi.fn().mockResolvedValue([]),
+    listOrganizationRoleScopes: vi.fn().mockResolvedValue(new Map()),
   }
   return {
     deps: { ids: createIdentifierGeneratorFake(), applications, authorization } as unknown as Deps,
@@ -87,6 +89,68 @@ const input = {
 }
 
 describe('Application Resource Server scopes', () => {
+  it('[spec: hosted-auth/consent-unavailable-scopes] marks requested scopes the user cannot delegate', async () => {
+    const { deps, authorization } = setup()
+    const scopedResource = {
+      ...resource,
+      scopeRegistry: {
+        scopes: [
+          { value: 'items:read', description: 'Read items', grantMode: 'assigned' },
+          { value: 'items:write', description: 'Write items', grantMode: 'assigned' },
+        ],
+      },
+    }
+    authorization.findResources.mockResolvedValue([scopedResource])
+    authorization.findResourceByResourceUrl.mockResolvedValue(scopedResource)
+    authorization.findResource.mockResolvedValue(scopedResource)
+    const created = await createApplication(
+      deps,
+      'https://auth.example',
+      { ...input, resourceScopes: [{ resourceServerId: resource.id, scopes: ['items:read', 'items:write'] }] },
+      'admin-1',
+    )
+    authorization.listOrganizationRoleScopes.mockResolvedValue(
+      new Map([['member', [{ resourceId: resource.id, scope: 'items:read' }]]]),
+    )
+    const load = (reference?: string) =>
+      loadConsentRequest(
+        deps,
+        'https://auth.example',
+        {
+          clientId: created.clientId,
+          redirectUri: input.redirectUris[0],
+          scope: 'openid items:read items:write',
+          authorizationParams: { resource: resource.resourceUrl, ...(reference ? { ba_ref: reference } : {}) },
+        },
+        { id: 'user-1', username: 'user' },
+      )
+
+    await expect(load()).resolves.toMatchObject({
+      requestedPermissions: [
+        { value: 'openid', available: true },
+        { value: 'items:read', available: true },
+        { value: 'items:write', available: false },
+      ],
+    })
+    await expect(load('organization:org-1')).resolves.toMatchObject({
+      requestedPermissions: [
+        { value: 'openid', available: true },
+        { value: 'items:read', available: true },
+        { value: 'items:write', available: false },
+      ],
+    })
+    authorization.listActiveUserScopeEntitlements.mockResolvedValue([
+      { scope: 'items:write', organizationId: null, expiresAt: null },
+    ])
+    await expect(load('user:user-1')).resolves.toMatchObject({
+      requestedPermissions: [
+        { value: 'openid', available: true },
+        { value: 'items:read', available: false },
+        { value: 'items:write', available: true },
+      ],
+    })
+  })
+
   it('validates create and update allowlists', async () => {
     const { deps, authorization } = setup()
     const created = await createApplication(deps, 'https://auth.example', input, 'admin-1')

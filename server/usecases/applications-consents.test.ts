@@ -37,6 +37,8 @@ function createApplication(
       }),
     findOrganization: deps.authorization?.findOrganization ?? (async () => ({ disabled: false })),
     listUserMemberships: deps.authorization?.listUserMemberships ?? (async () => []),
+    listActiveUserScopeEntitlements: deps.authorization?.listActiveUserScopeEntitlements ?? (async () => []),
+    listOrganizationRoleScopes: deps.authorization?.listOrganizationRoleScopes ?? (async () => new Map()),
     listOrganizations:
       deps.authorization?.listOrganizations ??
       (async () => ({
@@ -325,7 +327,8 @@ describe('service.test 3', () => {
       findResources: async () => [resource],
       findResource: async () => resource,
       findResourceByResourceUrl: async () => resource,
-      listUserMemberships: async (userId: string) => (userId === 'member-1' ? [{ organizationId: 'org-1' }] : []),
+      listUserMemberships: async (userId: string) =>
+        userId === 'member-1' ? [{ organizationId: 'org-1', roles: [] }] : [],
       findMemberByOrganizationUser: async (_organizationId: string, userId: string) =>
         userId === 'member-1' ? { id: 'membership-1' } : null,
     }
@@ -531,7 +534,11 @@ describe('service.test 3', () => {
         },
       },
     }
-    let memberships = [{ organizationId: 'org-a' }, { organizationId: 'org-disabled' }, { organizationId: 'org-b' }]
+    let memberships = [
+      { organizationId: 'org-a', roles: [] as string[] },
+      { organizationId: 'org-disabled', roles: [] as string[] },
+      { organizationId: 'org-b', roles: [] as string[] },
+    ]
     let requestedResource = resources.public
     const organizations = new Map([
       ['org-a', { id: 'org-a', name: 'Organization A', displayName: 'Alpha', disabled: false }],
@@ -625,7 +632,7 @@ describe('service.test 3', () => {
       status: 400,
       message: 'No active authorization Context is available for this request.',
     })
-    memberships = [{ organizationId: 'org-a' }]
+    memberships = [{ organizationId: 'org-a', roles: [] }]
     organizations.set('org-a', { ...organizations.get('org-a')!, disabled: true })
     await expect(loadConsentRequest(deps, issuer, privateApplicationRequest, { id: 'user-1' })).rejects.toMatchObject({
       status: 400,
