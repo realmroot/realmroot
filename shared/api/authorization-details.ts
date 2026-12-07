@@ -38,6 +38,25 @@ export const authorizationDetailCatalogSchema = z
 export type AuthorizationDetail = z.infer<typeof authorizationDetailSchema>
 export type AuthorizationDetailCatalogItem = z.infer<typeof authorizationDetailCatalogItemSchema>
 
+/**
+ * RFC 9396 lets an authorization server enrich the details it returns. A stored detail still
+ * names the same Context when every member it carries is unchanged in the current detail.
+ */
+export function describesStoredDetail(current: AuthorizationDetail, stored: AuthorizationDetail) {
+  return Object.entries(stored).every(([key, value]) => canonicalJsonValue(current[key]) === canonicalJsonValue(value))
+}
+
+function canonicalJsonValue(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJsonValue).join(',')}]`
+  if (value && typeof value === 'object') {
+    return `{${Object.entries(value)
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([key, entry]) => `${JSON.stringify(key)}:${canonicalJsonValue(entry)}`)
+      .join(',')}}`
+  }
+  return String(JSON.stringify(value))
+}
+
 function isJsonValue(value: unknown): value is JsonValue {
   if (value === null || typeof value === 'string' || typeof value === 'boolean') return true
   if (typeof value === 'number') return Number.isFinite(value)

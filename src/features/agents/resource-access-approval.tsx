@@ -4,6 +4,7 @@ import type {
   AuthorizationDetailCatalogEntry,
   DecideAccessRequest,
 } from '@shared/api/agent-api'
+import { describesStoredDetail } from '@shared/api/authorization-details'
 import { CheckCircle2, CircleAlert, XCircle } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { AuthLayout } from '@/components/layout/auth-layout'
@@ -503,7 +504,9 @@ function resolveAuthorizationDetails(
     }
   }
   const requirements = requested.map((detail, index) => {
-    const exactConnected = connected.some((candidate) => canonicalJson(candidate) === canonicalJson(detail))
+    const exactConnected = connected.some(
+      (candidate) => describesStoredDetail(candidate, detail) || describesStoredDetail(detail, candidate),
+    )
     const generic = templates.some((template) => canonicalJson(template) === canonicalJson(detail))
     if (!generic) {
       return { index, kind: 'fixed' as const, requested: detail, authorized: exactConnected }

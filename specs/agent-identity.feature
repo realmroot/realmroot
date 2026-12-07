@@ -517,6 +517,16 @@ Feature: Agent identity and delegated API authorization
       And stores both dimensions with the token lease
       And audit events expose only safe authorization detail type and identifier projections
 
+    @entrypoint:agent-protocol @journey:external-resource-enriched-authorization-details @proof:unit
+    Scenario: Existing grants keep working when the authorization server enriches a Context
+      Given an Agent holds a grant for a Context whose authorization detail Realmroot stored
+      When the authorization server later returns that Context with additional members
+      Then Realmroot treats it as the same Context because every stored member is unchanged
+      And the catalog still reports the grant as authorized for that Context
+      And a request naming the stored detail resolves to the current detail and reuses the grant without a new approval
+      And refresh and token exchange accept the enriched detail and issue the granted authority
+      But a detail whose stored members changed is a different Context
+
     @entrypoint:product-ui @journey:external-resource-rich-authorization-reauthorization @proof:unit
     Scenario: Reauthorization removes stale contextual authority without changing non-RAR resources
       Given an existing external resource account has active contextual Agent grants
