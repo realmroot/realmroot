@@ -4,7 +4,7 @@ import type {
   AuthorizationDetailCatalogEntry,
   DecideAccessRequest,
 } from '@shared/api/agent-api'
-import { describesStoredDetail } from '@shared/api/authorization-details'
+import { describesStoredDetail, isContextIdentifierDetail } from '@shared/api/authorization-details'
 import { CheckCircle2, CircleAlert, XCircle } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { AuthLayout } from '@/components/layout/auth-layout'
@@ -180,6 +180,7 @@ export function ResourceAccessApproval() {
     requiresAccountConnection,
   )
   const approvedAuthorizationDetails = authorizationDetailResolution.approved
+  const uncoveredContext = authorizationDetailResolution.uncoveredContext
   const connectionHasRequestedScopes =
     request !== null && connection !== null && request.scopes.every((scope) => connection.scopes.includes(scope))
   const expiryIsValid = mode !== 'until' || isFutureExpiry(expiresAt)
@@ -273,6 +274,7 @@ export function ResourceAccessApproval() {
         {request && accountAuthorizationStep ? (
           <AccountAuthorizationStep
             connection={connection}
+            contextName={uncoveredContext}
             error={error ?? catalogError}
             onContinue={() => void connectAccount()}
             resourceName={request.resourceServer.name}
@@ -408,6 +410,7 @@ export function ResourceAccessApproval() {
 
 function AccountAuthorizationStep({
   connection,
+  contextName,
   error,
   onContinue,
   resourceName,
@@ -415,6 +418,7 @@ function AccountAuthorizationStep({
   submitting,
 }: {
   connection: AccountConnection | null
+  contextName: string | null
   error: string | null
   onContinue: () => void
   resourceName: string
@@ -426,15 +430,21 @@ function AccountAuthorizationStep({
     <section className="decisionPrerequisite" aria-labelledby="account-authorization-title">
       <div className="decisionPrerequisiteCopy">
         <p className="decisionPrerequisiteEyebrow">
-          {updating ? 'Additional permission required' : 'Account required'}
+          {contextName ? 'Context not connected yet' : updating ? 'Additional permission required' : 'Account required'}
         </p>
         <h2 id="account-authorization-title">
-          {updating ? `Update ${resourceName} permissions to continue` : `Connect your ${resourceName} account`}
+          {contextName
+            ? `Add ${contextName} to your ${resourceName} account`
+            : updating
+              ? `Update ${resourceName} permissions to continue`
+              : `Connect your ${resourceName} account`}
         </h2>
         <p>
-          {updating
-            ? `${resourceName} must approve the additional permissions before you can review and authorize this Agent request.`
-            : `Realmroot needs a connected ${resourceName} account before you can review and authorize this Agent request.`}
+          {contextName
+            ? `The Agent asks for ${contextName}, which your ${resourceName} account does not cover yet. ${resourceName} will ask you to grant access to it before you can review and authorize this Agent request.`
+            : updating
+              ? `${resourceName} must approve the additional permissions before you can review and authorize this Agent request.`
+              : `Realmroot needs a connected ${resourceName} account before you can review and authorize this Agent request.`}
         </p>
       </div>
       {connection ? (
@@ -501,9 +511,17 @@ function resolveAuthorizationDetails(
       })),
       accountAuthorized: true,
       approved: requested,
+      uncoveredContext: null,
     }
   }
+  let uncoveredContext: string | null = null
   const requirements = requested.map((detail, index) => {
+    if (isContextIdentifierDetail(detail)) {
+      // The Agent named a Context by identifier; approve the connected Context that carries it.
+      const carrier = connected.find((candidate) => describesStoredDetail(candidate, detail))
+      uncoveredContext ??= carrier ? null : detail.identifier
+      return { index, kind: 'fixed' as const, requested: carrier ?? detail, authorized: carrier !== undefined }
+    }
     const exactConnected = connected.some(
       (candidate) => describesStoredDetail(candidate, detail) || describesStoredDetail(detail, candidate),
     )
@@ -536,6 +554,7 @@ function resolveAuthorizationDetails(
     requirements,
     accountAuthorized,
     approved: approved.length === requested.length ? approved : null,
+    uncoveredContext,
   }
 }
 

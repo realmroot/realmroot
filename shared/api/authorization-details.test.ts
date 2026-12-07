@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { describesStoredDetail } from './authorization-details'
+import { describesStoredDetail, isContextIdentifierDetail } from './authorization-details'
 
 describe('stored authorization details', () => {
   const stored = { type: 'project_access', project_id: 'project-1', scope: { org: 'acme', repos: ['a'] } }
@@ -20,5 +20,22 @@ describe('stored authorization details', () => {
     expect(describesStoredDetail({ ...stored, scope: { org: 'acme', repos: ['a', 'b'] } }, stored)).toBe(false)
     expect(describesStoredDetail({ type: 'project_access', scope: stored.scope }, stored)).toBe(false)
     expect(describesStoredDetail({ ...stored, project_id: null }, { ...stored, project_id: null })).toBe(true)
+  })
+})
+
+describe('Context identifier authorization details', () => {
+  it('[spec: agent-identity/external-resource-uncovered-context-request] recognizes only a type and a non-empty identifier', () => {
+    expect(isContextIdentifierDetail({ type: 'project_access', identifier: 'eslsoft' })).toBe(true)
+    expect(isContextIdentifierDetail({ type: 'project_access', identifier: ' ' })).toBe(false)
+    expect(isContextIdentifierDetail({ type: 'project_access', identifier: 7 })).toBe(false)
+    expect(isContextIdentifierDetail({ type: 'project_access', name: 'eslsoft' })).toBe(false)
+    expect(isContextIdentifierDetail({ type: 'project_access', identifier: 'eslsoft', actions: ['read'] })).toBe(false)
+  })
+
+  it('binds a returned Context by exact type and identifier', () => {
+    const request = { type: 'project_access', identifier: 'eslsoft' }
+    expect(describesStoredDetail({ ...request, installation_id: '1' }, request)).toBe(true)
+    expect(describesStoredDetail({ type: 'project_access', identifier: 'EslSoft' }, request)).toBe(false)
+    expect(describesStoredDetail({ type: 'other', identifier: 'eslsoft' }, request)).toBe(false)
   })
 })

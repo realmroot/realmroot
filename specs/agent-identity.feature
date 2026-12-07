@@ -587,6 +587,24 @@ Feature: Agent identity and delegated API authorization
       And Realmroot accepts the selected authorization detail as a subset of that snapshot
       And only a successful OAuth callback may replace the account authorization and invalidate grants the complete snapshot no longer covers
 
+    @entrypoint:agent-protocol @journey:external-resource-uncovered-context-request @proof:integration
+    Scenario: One approval adds a Context the controller's account does not cover yet
+      Given an external Resource Server advertises an authorization detail type
+      And the controller's account connection has no Context carrying a given opaque identifier
+      When the Agent requests scopes for an authorization detail with only that type and identifier
+      Then Realmroot creates one pending access request instead of rejecting the Context
+      And a request whose identifier a connected Context already carries is a request for that connected Context
+      When the controller opens the approval page
+      Then Realmroot names the requested Context as not connected yet
+      And presents account permission update as the only available action
+      When the controller updates the account authorization
+      Then Realmroot sends that type and identifier to the external authorization server
+      When the external authorization server returns a Context carrying the same identifier
+      Then Realmroot returns to the same approval with that Context resolved
+      And approving binds the Agent's authority to the returned Context
+      But when no returned Context carries the identifier
+      Then Realmroot returns to the approval with an error and grants nothing
+
     @entrypoint:agent-protocol @journey:agent-resource-discovery @proof:unit
     Scenario: An Agent discovers resource connection and scope status before requesting exact authority
       Given enabled native and externally authorized API resources exist

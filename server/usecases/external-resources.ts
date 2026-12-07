@@ -38,7 +38,9 @@ import {
   type AuthorizationDetail,
   authorizationDetailCatalogSchema,
   authorizationDetailsSchema,
+  type ContextIdentifierDetail,
   describesStoredDetail,
+  isContextIdentifierDetail,
 } from '@shared/api/authorization-details'
 import type {
   CreateAgentAccessRequest,
@@ -276,6 +278,17 @@ export async function completeResourceConnectionIntent(
       intent.authorizationDetails.map((detail) => detail.type),
       'OAuth token response',
     )
+  const missingContext = intent.authorizationDetails
+    .filter(isContextIdentifierDetail)
+    .find((requested) => !authorizationDetails.some((granted) => describesStoredDetail(granted, requested)))
+  if (missingContext) {
+    return {
+      outcome: 'context_not_granted' as const,
+      returnTo: intent.returnTo,
+      error: 'invalid_authorization_details',
+      errorDescription: `The authorization server did not grant the requested Context "${missingContext.identifier}".`,
+    }
+  }
   const resource = await requireEnabledResource(deps, intent.resourceId)
   assertProviderConnectionAuthorizationDetails(
     resource.authorizationDetails,
@@ -333,6 +346,7 @@ export async function completeResourceConnectionIntent(
     )
   }
   return {
+    outcome: 'connected' as const,
     ...toResourceConnection(connection),
     returnTo: intent.returnTo,
   }
@@ -1264,6 +1278,7 @@ async function resolveApprovalAuthorizationDetail(
   if (resourceServer.authorizationDetails.some((template) => canonicalJson(template) === canonicalJson(detail))) {
     return null
   }
+  if (isContextIdentifierDetail(detail)) return resolveApprovalContextIdentifier(deps, resourceServer, request, detail)
   if (!request.connectionId) return null
   const connection = await deps.externalResources.findConnection(request.connectionId)
   if (!connection || connection.status !== 'active') throw notFound('Active resource account connection was not found.')
@@ -1283,6 +1298,41 @@ async function resolveApprovalAuthorizationDetail(
     if (catalog.pagination.page >= catalog.pagination.totalPages) break
   }
   throw notFound('Authorization detail was not found.')
+}
+
+async function resolveApprovalContextIdentifier(
+  deps: Deps,
+  resourceServer: NonNullable<Awaited<ReturnType<Deps['authorization']['findResource']>>>,
+  request: AgentAccessRequestRecord,
+  detail: ContextIdentifierDetail,
+) {
+  const identity = await deps.agentIdentities.findIdentity(request.agentIdentityId)
+  if (!identity) throw notFound('Agent identity was not found.')
+  const connection = request.connectionId
+    ? await deps.externalResources.findConnection(request.connectionId)
+    : await deps.externalResources.findConnectionByOwnerResource({
+        resourceId: resourceServer.id,
+        ownerUserId: identity.identity.ownerUserId,
+        ownerOrganizationId: null,
+      })
+  if (connection?.status === 'active') {
+    for (let page = 1; ; page += 1) {
+      const catalog = await readResourceCatalog(deps, resourceServer, connection, request.agentIdentityId, {
+        limit: 100,
+        offset: (page - 1) * 100,
+      })
+      const match = catalog.items.find((item) => describesStoredDetail(item.authorizationDetail, detail))
+      if (match) {
+        return {
+          name: match.display.label,
+          description: match.display.description ?? null,
+          metadata: match.display.metadata ?? {},
+        }
+      }
+      if (catalog.pagination.page >= catalog.pagination.totalPages) break
+    }
+  }
+  return { name: detail.identifier, description: null, metadata: { identifier: detail.identifier } }
 }
 
 export async function getControllerAccessRequestByToken(deps: Deps, token: string, actorUserId: string) {
@@ -1515,6 +1565,16 @@ export async function decideAgentAccessRequest(
     authorizationDetails,
     actorUserId,
   )
+  const unresolvedContext = authorizationDetails
+    .filter(isContextIdentifierDetail)
+    .find(
+      (detail) => !connection?.authorizationDetails.some((current) => canonicalJson(current) === canonicalJson(detail)),
+    )
+  if (unresolvedContext) {
+    throw invalidAuthorizationDetails(
+      `Approve Context "${unresolvedContext.identifier}" as the Context the authorization server returned for it.`,
+    )
+  }
   const expiresAt = input.mode === 'until' ? new Date(input.expiresAt!) : null
   if (expiresAt && expiresAt.getTime() <= now.getTime()) throw badRequest('Permission expiry must be in the future.')
   const contextHash = await sha256(canonicalJson(authorizationDetails))
@@ -2502,8 +2562,11 @@ async function resolveRequestedAuthorizationDetails(
     }
     return authorizationDetails
   }
-  if (!connection)
+  if (!connection) {
+    // A Context named only by its identifier is connected through the approval itself.
+    if (authorizationDetails.every(isContextIdentifierDetail)) return authorizationDetails
     throw invalidAuthorizationDetails('Connect the Resource Server before selecting authorization details.')
+  }
   if (await serviceResourceFallbackAuthorization(deps, resourceServer, connection)) {
     throw invalidAuthorizationDetails('This Resource Server does not use authorization details.')
   }
@@ -2519,9 +2582,12 @@ async function resolveRequestedAuthorizationDetails(
   const resolved = authorizationDetails.map((detail) => {
     const exact = available.find((candidate) => canonicalJson(candidate) === canonicalJson(detail))
     if (exact) return exact
-    // A detail stored before the authorization server enriched it names the current entry.
+    // A detail stored before the authorization server enriched it, or a Context named only by
+    // identifier, resolves to the single current entry that describes it.
     const current = available.filter((candidate) => describesStoredDetail(candidate, detail))
-    return current.length === 1 ? current[0]! : null
+    if (current.length === 1) return current[0]!
+    // An identifier no connected Context carries stays pending until the approval reauthorizes.
+    return current.length === 0 && isContextIdentifierDetail(detail) ? detail : null
   })
   if (resolved.some((detail) => detail === null)) {
     throw invalidAuthorizationDetails('Authorization detail is not available through this Resource Server connection.')
@@ -3088,16 +3154,21 @@ function accessRequestAuthorizationDetails(
   }
   if (authorizationDetails.length === 0) return resource.authorizationDetails
   const templates = resource.authorizationDetails
+  const supportedTypes = new Set(templates.map((template) => template.type))
   if (
     authorizationDetails.some(
-      (detail) => !templates.some((template) => authorizationDetailMatchesTemplate(detail, template)),
+      (detail) =>
+        !templates.some((template) => authorizationDetailMatchesTemplate(detail, template)) &&
+        !(isContextIdentifierDetail(detail) && supportedTypes.has(detail.type)),
     ) ||
     hasDuplicateAuthorizationDetails(authorizationDetails)
   ) {
     throw invalidAuthorizationDetails('Requested authorization details contain an unsupported or duplicate entry.')
   }
   const concrete = authorizationDetails.filter(
-    (detail) => !templates.some((template) => canonicalJson(template) === canonicalJson(detail)),
+    (detail) =>
+      !isContextIdentifierDetail(detail) &&
+      !templates.some((template) => canonicalJson(template) === canonicalJson(detail)),
   )
   if (concrete.length > 0) assertAccessRequestAuthorizationDetails(resource, concrete)
   return authorizationDetails

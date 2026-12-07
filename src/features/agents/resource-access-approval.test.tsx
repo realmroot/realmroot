@@ -473,6 +473,58 @@ describe('Agent resource access approval', () => {
     expect(api.decideAgentResourceApproval).not.toHaveBeenCalled()
   })
 
+  it('[spec: agent-identity/external-resource-uncovered-context-request] asks the controller to add a Context the account does not cover yet', async () => {
+    const contextRequest = {
+      ...request,
+      authorizationDetails: [{ type: 'project', identifier: 'project-2' }],
+      authorizationDetail: { ...request.authorizationDetail, name: 'project-2' },
+    }
+    api.getAgentResourceApproval.mockResolvedValue(contextRequest)
+    api.listApprovalAccountConnections.mockResolvedValue({
+      items: [{ ...connection, scopes: [] }],
+      pagination: { page: 1, pageSize: 50, totalItems: 1, totalPages: 1 },
+    })
+
+    render(<ResourceAccessApproval />)
+
+    expect(await screen.findByRole('heading', { name: 'Add project-2 to your ZPan account' })).toBeTruthy()
+    expect(screen.getByText('Context not connected yet')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Authorize' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Update permissions' }))
+    await waitFor(() =>
+      expect(api.createAccountConnection).toHaveBeenCalledWith({
+        context: 'access-request',
+        accessRequestId: 'request-1',
+        approvalToken: 'approval token',
+      }),
+    )
+  })
+
+  it('[spec: agent-identity/external-resource-uncovered-context-request] approves the connected Context that carries the requested identifier', async () => {
+    const returned = { type: 'project', identifier: 'project-2', project_id: 'project-2', actions: ['read'] }
+    api.getAgentResourceApproval.mockResolvedValue({
+      ...request,
+      authorizationDetails: [{ type: 'project', identifier: 'project-2' }],
+      authorizationDetail: { ...request.authorizationDetail, name: 'Project Two' },
+    })
+    api.listApprovalAccountConnections.mockResolvedValue({
+      items: [{ ...connection, authorizationDetails: [...connection.authorizationDetails, returned] }],
+      pagination: { page: 1, pageSize: 50, totalItems: 1, totalPages: 1 },
+    })
+
+    render(<ResourceAccessApproval />)
+
+    expect(await screen.findByText('Project Two')).toBeTruthy()
+    fireEvent.click(await screen.findByRole('button', { name: 'Authorize' }))
+    await waitFor(() =>
+      expect(api.decideAgentResourceApproval).toHaveBeenCalledWith('request-1', 'approval token', {
+        decision: 'approve',
+        mode: 'once',
+        authorizationDetails: [returned],
+      }),
+    )
+  })
+
   it('[spec: agent-identity/resource-account-reauthorization] reports catalog failures without starting permission update', async () => {
     api.listApprovalAuthorizationDetailCatalog.mockRejectedValue(new Error('Authorization context lookup failed.'))
 
