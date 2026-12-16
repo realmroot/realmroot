@@ -765,9 +765,18 @@ describe('authorization management over real D1', () => {
       agentIdentityId: 'atomic-identity',
       resourceServerId: resource.id,
       connectionId: null,
-      authorizationContextHash: 'ctx-empty',
+      entitlements: [{ id: 'atomic-once-entitlement', authorizationContextHash: 'ctx-empty' }],
       scopes: ['files:once'],
     }
+    await expect(
+      harness.deps.externalResources.issueTokenLeaseWithAudit(
+        onceLease('atomic-once-lease-changed'),
+        { ...onceBoundary, entitlements: [{ id: 'atomic-once-entitlement', authorizationContextHash: 'ctx-other' }] },
+        ['atomic-once-entitlement'],
+        now,
+        { ...audit, id: 'atomic-once-audit-changed', accessRequestId: 'atomic-once-request' },
+      ),
+    ).resolves.toBeNull()
     const [firstLease, secondLease] = await Promise.all([
       harness.deps.externalResources.issueTokenLeaseWithAudit(
         onceLease('atomic-once-lease-1'),

@@ -1066,7 +1066,11 @@ export function createExternalResourceRepository(db: Database): ExternalResource
               or entitlement.agent_identity_id <> ${boundary.agentIdentityId}
               or entitlement.resource_server_id <> ${boundary.resourceServerId}
               or entitlement.connection_id is not ${boundary.connectionId}
-              or entitlement.authorization_context_hash <> ${boundary.authorizationContextHash}
+              or entitlement.authorization_context_hash is not (
+                select json_extract(expected.value, '$.authorizationContextHash')
+                from json_each(${JSON.stringify(boundary.entitlements)}) as expected
+                where json_extract(expected.value, '$.id') = entitlement.id
+              )
               or entitlement.ended_at is not null
               or (entitlement.expires_at is not null and entitlement.expires_at <= ${input.createdAt.getTime()})
               or not exists (

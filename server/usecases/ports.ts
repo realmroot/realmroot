@@ -748,7 +748,8 @@ export interface TokenLeaseAuthorizationBoundary {
   agentIdentityId: string
   resourceServerId: string
   connectionId: string | null
-  authorizationContextHash: string
+  /** Each leased Entitlement with the Context hash it was read with. */
+  entitlements: Array<{ id: string; authorizationContextHash: string }>
   scopes: string[]
 }
 

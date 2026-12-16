@@ -1902,7 +1902,7 @@ export async function issueTargetAccessToken(
       agentIdentityId: request.agentIdentityId,
       resourceServerId: request.resourceId,
       connectionId: request.connectionId,
-      authorizationContextHash: await sha256(canonicalJson(request.authorizationDetails)),
+      entitlements: leaseBoundaryEntitlements(entitlements),
       scopes: request.scopes,
     },
     entitlements.filter((entitlement) => entitlement.mode === 'once').map((entitlement) => entitlement.id),
@@ -2040,7 +2040,7 @@ async function issueNativeAccessToken(
       agentIdentityId: request.agentIdentityId,
       resourceServerId: request.resourceId,
       connectionId: request.connectionId,
-      authorizationContextHash: await sha256(canonicalJson(request.authorizationDetails)),
+      entitlements: leaseBoundaryEntitlements(entitlements),
       scopes: request.scopes,
     },
     entitlements.filter((entitlement) => entitlement.mode === 'once').map((entitlement) => entitlement.id),
@@ -3225,6 +3225,14 @@ function isAuthorizationDetailsSubset(requested: AuthorizationDetail[], allowed:
     remaining.splice(index, 1)
   }
   return true
+}
+
+/**
+ * A grant approved before the authorization server enriched its Context keeps the hash of the detail it
+ * was approved with, so the lease is bound to each Entitlement's own hash rather than the request's detail.
+ */
+function leaseBoundaryEntitlements(entitlements: ResourceScopeEntitlementRecord[]) {
+  return entitlements.map(({ id, authorizationContextHash }) => ({ id, authorizationContextHash }))
 }
 
 /** Two stored concrete details name the same Context when either is an enriched form of the other. */
