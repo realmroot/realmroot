@@ -79,6 +79,10 @@ realmroot exec github -- gh <arguments>
 realmroot exec cloudflare -- wrangler <arguments>
 ```
 
+Write `realmroot exec <server> -- <tool> …` in full on every line, and never
+wrap it in a shell function or alias — tools that rewrite commands cannot see
+through a wrapper, so the native tool then runs outside the Agent identity.
+
 Add `--context <context-id>` before `--` only for a one-time Context override.
 
 Native commands do not request or expand authority. If `exec` reports missing
