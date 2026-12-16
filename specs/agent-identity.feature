@@ -747,6 +747,16 @@ Feature: Agent identity and delegated API authorization
     And invalid permission bodies are rejected
     And equivalent Contexts reuse existing permissions regardless of JSON object key order
 
+  @journey:direct-agent-permission-enriched-context @entrypoint:restish @proof:integration
+  Scenario: A direct grant reuses an active permission after a provider enriches its Context
+    Given an active Agent holds a grant for a Context whose authorization detail Realmroot stored
+    And the authorization server later returns that Context with additional members
+    When the controller directly grants the same scope for that Resource
+    Then Realmroot reuses the existing active Entitlement instead of inserting a duplicate
+    And upgrades its lifetime only when the direct grant is stronger
+    And a subsequent token issuance still succeeds against that Entitlement
+    But a genuinely different Context or a detail with changed or missing stored members creates a separate Entitlement instead of widening authority
+
   Rule: Agent collections filter and sort before pagination
 
     @entrypoint:restish @journey:agent-owner-pagination @proof:unit

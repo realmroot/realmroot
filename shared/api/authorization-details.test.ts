@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest'
-import { describesStoredDetail, isContextIdentifierDetail } from './authorization-details'
+import {
+  currentDetailsDescribeStored,
+  describesStoredDetail,
+  exactAuthorizationDetails,
+  isContextIdentifierDetail,
+} from './authorization-details'
 
 describe('stored authorization details', () => {
   const stored = { type: 'project_access', project_id: 'project-1', scope: { org: 'acme', repos: ['a'] } }
@@ -20,6 +25,18 @@ describe('stored authorization details', () => {
     expect(describesStoredDetail({ ...stored, scope: { org: 'acme', repos: ['a', 'b'] } }, stored)).toBe(false)
     expect(describesStoredDetail({ type: 'project_access', scope: stored.scope }, stored)).toBe(false)
     expect(describesStoredDetail({ ...stored, project_id: null }, { ...stored, project_id: null })).toBe(true)
+  })
+
+  it('matches detail arrays tolerantly or exactly regardless of key or entry order', () => {
+    const other = { type: 'project_access', project_id: 'project-2' }
+    const enriched = { ...stored, identifier: 'project-1' }
+    const reordered = { scope: { repos: ['a'], org: 'acme' }, project_id: 'project-1', type: 'project_access' }
+    expect(currentDetailsDescribeStored([other, enriched], [stored, other])).toBe(true)
+    expect(currentDetailsDescribeStored([stored], [enriched])).toBe(false)
+    expect(currentDetailsDescribeStored([enriched], [stored, other])).toBe(false)
+    expect(exactAuthorizationDetails([other, reordered], [stored, other])).toBe(true)
+    expect(exactAuthorizationDetails([enriched], [stored])).toBe(false)
+    expect(exactAuthorizationDetails([stored], [stored, other])).toBe(false)
   })
 })
 

@@ -242,6 +242,106 @@ describe('external API resource authorization', () => {
     ).rejects.toThrow('future')
   })
 
+  it('[spec: agent-identity/direct-agent-permission-enriched-context] reuses an active Entitlement after a provider enriches its Context without widening different details', async () => {
+    const deps = authorizationCatalogDeps({
+      grantedScopes: ['projects:read', 'authorization-details:read'],
+    })
+    const template = { type: 'project_access', actions: ['read'] }
+    const stored = { type: 'project_access', project_id: 'project-1', actions: ['read'] }
+    const enriched = { ...stored, identifier: 'project-1' }
+    const other = { type: 'project_access', project_id: 'project-2', actions: ['read'], identifier: 'project-2' }
+    const narrower = { type: 'project_access', project_id: 'project-1', actions: ['read'] }
+    const existingStored: ResourceScopeEntitlementRecord = {
+      ...grantRecord(),
+      id: 'ent-stored-1',
+      authorizationDetails: [stored],
+      authorizationContextHash: 'hash-stored-1',
+      mode: 'until',
+      expiresAt: new Date('2030-01-01T00:00:00.000Z'),
+    }
+    const existingEnriched: ResourceScopeEntitlementRecord = {
+      ...grantRecord(),
+      id: 'ent-enriched-only',
+      scope: 'projects:read',
+      authorizationDetails: [{ type: 'project_access', project_id: 'project-3', actions: ['read'], identifier: 'p3' }],
+      authorizationContextHash: 'hash-enriched-only',
+      mode: 'persistent',
+      expiresAt: null,
+    }
+    vi.mocked(deps.authorization.findResourceByResourceUrl).mockResolvedValue({
+      ...resource(),
+      authorizationDetails: [template],
+    })
+    const connection = {
+      ...connectionRecord(),
+      grantedScopes: ['projects:read', 'authorization-details:read'],
+      authorizationDetails: [enriched, other],
+    }
+    vi.mocked(deps.externalResources.findConnectionByOwnerResource).mockResolvedValue(connection)
+    vi.mocked(deps.externalResources.findConnection).mockResolvedValue(connection)
+    let catalogDetails: AuthorizationDetail[] = [enriched, other]
+    vi.mocked(deps.externalHttp.fetch).mockImplementation(async () =>
+      Response.json({
+        items: catalogDetails.map((authorizationDetail) => ({
+          authorizationDetail,
+          grantedScopes: ['projects:read'],
+          display: { label: String(authorizationDetail.project_id) },
+        })),
+        pagination: { page: 1, pageSize: 100, totalItems: catalogDetails.length, totalPages: 1 },
+      }),
+    )
+    const activeByHash = new Map<string, ResourceScopeEntitlementRecord>([
+      [existingStored.authorizationContextHash, existingStored],
+      [existingEnriched.authorizationContextHash, existingEnriched],
+    ])
+    vi.mocked(deps.externalResources.listActiveEntitlementsByAgent).mockImplementation(async () => [
+      ...activeByHash.values(),
+    ])
+    deps.authorization.createScopeEntitlement = vi.fn(async (record) => {
+      const hit = activeByHash.get(record.authorizationContextHash)
+      if (hit) {
+        const updated = { ...hit, mode: record.mode, expiresAt: record.expiresAt, updatedAt: record.updatedAt }
+        activeByHash.set(record.authorizationContextHash, updated)
+        return updated
+      }
+      activeByHash.set(record.authorizationContextHash, record)
+      return record
+    })
+
+    const granted = await createAgentPermission(
+      deps,
+      'identity-1',
+      { resource: resource().resourceUrl, scopes: ['projects:read'], mode: 'persistent' },
+      'user-1',
+    )
+    expect(granted).toHaveLength(2)
+    expect(granted[0]).toMatchObject({
+      id: existingStored.id,
+      authorizationDetails: [stored],
+      mode: 'persistent',
+      expiresAt: null,
+    })
+    expect(granted[1]?.id).not.toBe(existingStored.id)
+    expect(granted[1]?.authorizationDetails).toEqual([other])
+    expect(activeByHash.size).toBe(3)
+
+    // A catalog detail that omits a stored member (`identifier`) must not match the more specific stored grant.
+    const missingMember = { type: 'project_access', project_id: 'project-3', actions: ['read'] }
+    catalogDetails = [missingMember]
+    const connectionMissing = { ...connection, authorizationDetails: [missingMember, narrower] }
+    vi.mocked(deps.externalResources.findConnectionByOwnerResource).mockResolvedValue(connectionMissing)
+    vi.mocked(deps.externalResources.findConnection).mockResolvedValue(connectionMissing)
+    const separate = await createAgentPermission(
+      deps,
+      'identity-1',
+      { resource: resource().resourceUrl, scopes: ['projects:read'], mode: 'persistent' },
+      'user-1',
+    )
+    expect(separate).toHaveLength(1)
+    expect(separate[0]?.id).not.toBe(existingEnriched.id)
+    expect(activeByHash.size).toBe(4)
+  })
+
   it('rejects a deleted external resource connection intent', async () => {
     const deps = createTestDeps()
     authorizationDeps(deps)
