@@ -8,6 +8,7 @@ import {
   agentIdentity,
   agentIdentityBinding,
   approvalRequest,
+  externalTokenLease,
   resourceScopeEntitlement,
 } from '@server/db/schema'
 import { agentGovernanceAuditRecord } from '@server/usecases/agent-audit'
@@ -1287,6 +1288,113 @@ describe('Agent identity enrollment over real D1', () => {
       }),
     ])
   })
+
+  it('issues a token for a grant approved before its Context was enriched [spec: agent-identity/external-resource-enriched-context-token]', async () => {
+    const seeded = await seedAgent(harness, userId, 'enriched')
+    const intent = await createIntent(harness, userId, { name: 'Enriched Agent', protocolAgentId: seeded.agentId })
+    const approved = await approveIntent(harness, ownerCookie, intent.id)
+    const active = await harness.deps.agentIdentities.findActiveBindingByProtocolAgent(seeded.agentId)
+    if (!active) throw new Error('Approved Agent identity binding was not persisted.')
+    const principal = {
+      issuer: approved.agent.issuer,
+      subject: approved.agent.subject,
+      identityId: approved.agent.id,
+      protocolAgentId: seeded.agentId,
+      hostId: seeded.hostId,
+      identity: active.identity,
+      binding: active.binding,
+    }
+    const authorizationServer = fakeContextAuthorizationServer()
+    harness.deps.externalHttp.fetch = authorizationServer.fetch
+    const connector = await harness.deps.connectors.create(contextConnector())
+    const created = await harness.request('/api/resource-servers', {
+      method: 'POST',
+      headers: jsonHeaders(adminCookie),
+      body: JSON.stringify({
+        identifier: 'enriched-projects-api',
+        resourceUrl: 'https://projects.example.com/api',
+        authorizationModel: 'external',
+        connectorId: connector.id,
+        ownerOrganizationId: platformOrganizationId,
+        authorizationDetails: [{ type: 'project_access', actions: ['read'] }],
+      }),
+    })
+    expect(created.status, await created.clone().text()).toBe(201)
+    const resource = (await created.json()) as { id: string }
+    const connectAccount = async () => {
+      const connect = await harness.request('/api/account/account-connections', {
+        method: 'POST',
+        headers: jsonHeaders(ownerCookie),
+        body: JSON.stringify({
+          context: 'resource',
+          apiResourceId: resource.id,
+          owner: { type: 'user' },
+          scopes: ['projects:read'],
+        }),
+      })
+      expect(connect.status, await connect.clone().text()).toBe(201)
+      await completeConnection(harness, ((await connect.json()) as { authorizationUrl: string }).authorizationUrl)
+    }
+    const requestProject = () =>
+      createAccessRequest(
+        harness.deps,
+        {
+          resourceServerId: resource.id,
+          scopes: ['projects:read'],
+          authorizationDetails: [{ type: 'project_access', identifier: 'project-1' }],
+          reason: 'Read the project',
+        },
+        principal,
+        'http://localhost',
+      )
+    authorizationServer.grant(['project-1'])
+    await connectAccount()
+    const stored = authorizationServer.detail('project-1')
+    const first = await requestProject()
+    const decision = await harness.request(`/api/account/access-requests/${first.id}/decision`, {
+      method: 'PUT',
+      headers: jsonHeaders(ownerCookie),
+      body: JSON.stringify({ decision: 'approve', mode: 'persistent', authorizationDetails: [stored] }),
+    })
+    expect(decision.status, await decision.clone().text()).toBe(200)
+    const [grant] = await harness.db
+      .select()
+      .from(resourceScopeEntitlement)
+      .where(eq(resourceScopeEntitlement.agentIdentityId, approved.agent.id))
+
+    // The authorization server now returns the same Context with an added member.
+    authorizationServer.enrich({ account_login: 'project-owner' })
+    await connectAccount()
+    const enriched = authorizationServer.detail('project-1')
+    expect(enriched).toEqual({ ...stored, account_login: 'project-owner' })
+
+    const reused = await requestProject()
+    expect(reused).toMatchObject({ status: 'approved', authorizationDetails: [enriched] })
+    const tokenUrl = `http://localhost/api/access-requests/${reused.id}/credentials`
+    const proof = await createDpopProof('POST', 'https://projects.example.com/token', 'enriched-token-proof')
+    await expect(
+      createAccessRequestCredential(
+        harness.deps,
+        reused.id,
+        proof.compact,
+        tokenUrl,
+        principal,
+        harness.agentTokenSigner,
+      ),
+    ).resolves.toMatchObject({ tokenType: 'DPoP', scopes: ['projects:read'], authorizationDetails: [enriched] })
+    await expect(
+      harness.db
+        .select({ entitlementIds: externalTokenLease.entitlementIds })
+        .from(externalTokenLease)
+        .where(eq(externalTokenLease.requestId, reused.id)),
+    ).resolves.toEqual([{ entitlementIds: [grant!.id] }])
+    await expect(
+      harness.db
+        .select({ id: resourceScopeEntitlement.id })
+        .from(resourceScopeEntitlement)
+        .where(eq(resourceScopeEntitlement.agentIdentityId, approved.agent.id)),
+    ).resolves.toEqual([{ id: grant!.id }])
+  })
 })
 
 function resourceOpenApiFetch(resourceUrl: string, scope: string) {
@@ -1383,11 +1491,13 @@ async function completeConnection(harness: Harness, authorizationUrl: string) {
 /** An external authorization server that echoes each requested Context `identifier` it grants. */
 function fakeContextAuthorizationServer() {
   let granted: string[] = []
+  let enrichment: Record<string, string> = {}
   const detail = (identifier: string) => ({
     type: 'project_access',
     identifier,
     actions: ['read'],
     project_name: `Project ${identifier}`,
+    ...enrichment,
   })
   const fetch = async (request: Request) => {
     const url = new URL(request.url)
@@ -1399,6 +1509,19 @@ function fakeContextAuthorizationServer() {
       })
     }
     if (url.pathname === '/token') {
+      const form = new URLSearchParams(await request.text())
+      if (form.get('grant_type') === 'urn:ietf:params:oauth:grant-type:jwt-bearer') {
+        return Response.json({ access_token: 'actor-token', token_type: 'Bearer', expires_in: 300 })
+      }
+      if (form.get('grant_type') === 'urn:ietf:params:oauth:grant-type:token-exchange') {
+        return Response.json({
+          access_token: 'target-token',
+          token_type: 'DPoP',
+          expires_in: 300,
+          scope: form.get('scope'),
+          authorization_details: JSON.parse(form.get('authorization_details') ?? '[]'),
+        })
+      }
       return Response.json({
         access_token: `access-${granted.join('-')}`,
         refresh_token: 'refresh-context',
@@ -1416,6 +1539,9 @@ function fakeContextAuthorizationServer() {
     detail,
     grant(identifiers: string[]) {
       granted = identifiers
+    },
+    enrich(members: Record<string, string>) {
+      enrichment = members
     },
   }
 }
