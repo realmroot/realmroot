@@ -1395,6 +1395,173 @@ describe('Agent identity enrollment over real D1', () => {
         .where(eq(resourceScopeEntitlement.agentIdentityId, approved.agent.id)),
     ).resolves.toEqual([{ id: grant!.id }])
   })
+
+  it('reuses an active Entitlement on a direct grant after its Context is enriched [spec: agent-identity/direct-agent-permission-enriched-context]', async () => {
+    const seeded = await seedAgent(harness, userId, 'direct-enriched')
+    const intent = await createIntent(harness, userId, {
+      name: 'Direct Enriched Agent',
+      protocolAgentId: seeded.agentId,
+    })
+    const approved = await approveIntent(harness, ownerCookie, intent.id)
+    const active = await harness.deps.agentIdentities.findActiveBindingByProtocolAgent(seeded.agentId)
+    if (!active) throw new Error('Approved Agent identity binding was not persisted.')
+    const principal = {
+      issuer: approved.agent.issuer,
+      subject: approved.agent.subject,
+      identityId: approved.agent.id,
+      protocolAgentId: seeded.agentId,
+      hostId: seeded.hostId,
+      identity: active.identity,
+      binding: active.binding,
+    }
+    const authorizationServer = fakeContextAuthorizationServer()
+    harness.deps.externalHttp.fetch = authorizationServer.fetch
+    const connector = await harness.deps.connectors.create(contextConnector())
+    const created = await harness.request('/api/resource-servers', {
+      method: 'POST',
+      headers: jsonHeaders(adminCookie),
+      body: JSON.stringify({
+        identifier: 'direct-enriched-projects-api',
+        resourceUrl: 'https://projects.example.com/api',
+        authorizationModel: 'external',
+        connectorId: connector.id,
+        ownerOrganizationId: platformOrganizationId,
+        authorizationDetails: [{ type: 'project_access', actions: ['read'] }],
+      }),
+    })
+    expect(created.status, await created.clone().text()).toBe(201)
+    const resource = (await created.json()) as { id: string }
+    const connectAccount = async () => {
+      const connect = await harness.request('/api/account/account-connections', {
+        method: 'POST',
+        headers: jsonHeaders(ownerCookie),
+        body: JSON.stringify({
+          context: 'resource',
+          apiResourceId: resource.id,
+          owner: { type: 'user' },
+          scopes: ['projects:read'],
+        }),
+      })
+      expect(connect.status, await connect.clone().text()).toBe(201)
+      await completeConnection(harness, ((await connect.json()) as { authorizationUrl: string }).authorizationUrl)
+    }
+
+    authorizationServer.grant(['project-1'])
+    await connectAccount()
+    const stored = authorizationServer.detail('project-1')
+    const initialGrant = await harness.request(`/api/agents/${approved.agent.id}/permissions`, {
+      method: 'POST',
+      headers: jsonHeaders(ownerCookie),
+      body: JSON.stringify({
+        resource: 'https://projects.example.com/api',
+        scopes: ['projects:read'],
+        mode: 'until',
+        expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+      }),
+    })
+    expect(initialGrant.status, await initialGrant.clone().text()).toBe(201)
+    const {
+      items: [original],
+    } = (await initialGrant.json()) as { items: Array<{ id: string; mode: string }> }
+    expect(original).toMatchObject({ mode: 'until' })
+
+    // Provider enriches project-1 and adds a genuinely different Context (project-2).
+    authorizationServer.enrich({ account_login: 'project-owner' })
+    authorizationServer.grant(['project-1', 'project-2'])
+    await connectAccount()
+    const enriched = authorizationServer.detail('project-1')
+    const other = authorizationServer.detail('project-2')
+    expect(enriched).toEqual({ ...stored, account_login: 'project-owner' })
+
+    // Direct grant after enrichment must reuse project-1 (upgrading lifetime) and create a separate grant for project-2.
+    const directGrant = await harness.request(`/api/agents/${approved.agent.id}/permissions`, {
+      method: 'POST',
+      headers: jsonHeaders(ownerCookie),
+      body: JSON.stringify({
+        resource: 'https://projects.example.com/api',
+        scopes: ['projects:read'],
+        mode: 'persistent',
+      }),
+    })
+    expect(directGrant.status, await directGrant.clone().text()).toBe(201)
+    const { items: directItems } = (await directGrant.json()) as {
+      items: Array<{ id: string; mode: string; authorizationDetails: unknown[] }>
+    }
+    expect(directItems).toHaveLength(2)
+    expect(directItems[0]).toMatchObject({ id: original!.id, mode: 'persistent', authorizationDetails: [stored] })
+    expect(directItems[1]?.id).not.toBe(original!.id)
+    expect(directItems[1]).toMatchObject({ mode: 'persistent', authorizationDetails: [other] })
+
+    const storedRows = await harness.db
+      .select()
+      .from(resourceScopeEntitlement)
+      .where(eq(resourceScopeEntitlement.agentIdentityId, approved.agent.id))
+    expect(storedRows).toHaveLength(2)
+
+    // Token issuance still succeeds against the reused pre-enrichment Entitlement (#284).
+    const request = await createAccessRequest(
+      harness.deps,
+      {
+        resourceServerId: resource.id,
+        scopes: ['projects:read'],
+        authorizationDetails: [{ type: 'project_access', identifier: 'project-1' }],
+        reason: 'Read after direct grant on enriched Context',
+      },
+      principal,
+      'http://localhost',
+    )
+    expect(request).toMatchObject({ status: 'approved', authorizationDetails: [enriched] })
+    const proof = await createDpopProof('POST', 'https://projects.example.com/token', 'direct-enriched-token-proof')
+    await expect(
+      createAccessRequestCredential(
+        harness.deps,
+        request.id,
+        proof.compact,
+        `http://localhost/api/access-requests/${request.id}/credentials`,
+        principal,
+        harness.agentTokenSigner,
+      ),
+    ).resolves.toMatchObject({ tokenType: 'DPoP', scopes: ['projects:read'], authorizationDetails: [enriched] })
+
+    // Repository-level createScopeEntitlement also dedupes enriched details directly without widening narrower ones.
+    const originalRow = storedRows.find((row) => row.id === original!.id)!
+    const now = new Date()
+    const repoReused = await harness.deps.authorization.createScopeEntitlement(
+      {
+        ...originalRow,
+        id: 'repo-enriched-attempt',
+        authorizationDetails: [enriched],
+        authorizationContextHash: 'enriched-context-hash',
+        createdAt: now,
+        updatedAt: now,
+      },
+      now,
+    )
+    expect(repoReused.id).toBe(original!.id)
+    expect(repoReused.authorizationContextHash).toBe(originalRow.authorizationContextHash)
+
+    // A narrower detail missing a stored member must never match the richer stored grant for project-2.
+    const project2Row = storedRows.find((row) => row.id === directItems[1]!.id)!
+    const narrower = { type: 'project_access', identifier: 'project-2', actions: ['read'] }
+    const repoSeparate = await harness.deps.authorization.createScopeEntitlement(
+      {
+        ...project2Row,
+        id: 'repo-narrower-attempt',
+        authorizationDetails: [narrower],
+        authorizationContextHash: 'narrower-context-hash',
+        createdAt: now,
+        updatedAt: now,
+      },
+      now,
+    )
+    expect(repoSeparate.id).toBe('repo-narrower-attempt')
+    expect(
+      await harness.db
+        .select()
+        .from(resourceScopeEntitlement)
+        .where(eq(resourceScopeEntitlement.agentIdentityId, approved.agent.id)),
+    ).toHaveLength(3)
+  })
 })
 
 function resourceOpenApiFetch(resourceUrl: string, scope: string) {

@@ -39,7 +39,9 @@ import {
   authorizationDetailCatalogSchema,
   authorizationDetailsSchema,
   type ContextIdentifierDetail,
+  currentDetailsDescribeStored,
   describesStoredDetail,
+  exactAuthorizationDetails,
   isContextIdentifierDetail,
 } from '@shared/api/authorization-details'
 import type {
@@ -1487,10 +1489,26 @@ export async function createAgentPermission(
       selection.grantedScopes,
     )
   }
+  const existing = (await deps.externalResources.listActiveEntitlementsByAgent(agentId, now)).filter(
+    (entitlement) => entitlement.resourceServerId === resource.id && entitlement.connectionId === connectionId,
+  )
   const permissions = []
   for (const { authorizationDetails } of selections) {
     const authorizationContextHash = await sha256(canonicalJson(authorizationDetails))
     for (const scope of scopes) {
+      const exact = existing.find(
+        (entitlement) =>
+          entitlement.scope === scope &&
+          (entitlement.authorizationContextHash === authorizationContextHash ||
+            exactAuthorizationDetails(entitlement.authorizationDetails, authorizationDetails)),
+      )
+      const tolerant = exact
+        ? null
+        : existing.find(
+            (entitlement) =>
+              entitlement.scope === scope &&
+              currentDetailsDescribeStored(authorizationDetails, entitlement.authorizationDetails),
+          )
       const entitlement = await deps.authorization.createScopeEntitlement(
         {
           id: deps.ids.generate(),
@@ -1500,8 +1518,8 @@ export async function createAgentPermission(
           organizationId: null,
           resourceServerId: resource.id,
           connectionId,
-          authorizationDetails,
-          authorizationContextHash,
+          authorizationDetails: tolerant?.authorizationDetails ?? authorizationDetails,
+          authorizationContextHash: tolerant?.authorizationContextHash ?? authorizationContextHash,
           scope,
           mode: input.mode,
           grantedByUserId: actorUserId,
@@ -3242,25 +3260,6 @@ function sameStoredDetail(left: AuthorizationDetail, right: AuthorizationDetail)
 
 function sameStoredDetails(left: AuthorizationDetail[], right: AuthorizationDetail[]) {
   return left.length === right.length && isAuthorizationDetailsSubset(left, right)
-}
-
-/** Each stored detail is described by a distinct current detail from the authorization server or request. */
-function currentDetailsDescribeStored(current: AuthorizationDetail[], stored: AuthorizationDetail[]) {
-  if (current.length !== stored.length) return false
-  const remaining = [...current]
-  for (const detail of stored) {
-    const index = remaining.findIndex((candidate) => describesStoredDetail(candidate, detail))
-    if (index === -1) return false
-    remaining.splice(index, 1)
-  }
-  return true
-}
-
-function exactAuthorizationDetails(left: AuthorizationDetail[], right: AuthorizationDetail[]) {
-  if (left.length !== right.length) return false
-  const leftEntries = left.map(canonicalJson).sort()
-  const rightEntries = right.map(canonicalJson).sort()
-  return leftEntries.every((value, index) => value === rightEntries[index])
 }
 
 function authorizationDetailsMatchRequest(approved: AuthorizationDetail[], requested: AuthorizationDetail[]) {

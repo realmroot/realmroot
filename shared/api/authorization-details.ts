@@ -61,6 +61,26 @@ export function describesStoredDetail(current: AuthorizationDetail, stored: Auth
   return Object.entries(stored).every(([key, value]) => canonicalJsonValue(current[key]) === canonicalJsonValue(value))
 }
 
+/** Each stored detail is described by a distinct current detail from the authorization server or request. */
+export function currentDetailsDescribeStored(current: AuthorizationDetail[], stored: AuthorizationDetail[]) {
+  if (current.length !== stored.length) return false
+  const remaining = [...current]
+  for (const detail of stored) {
+    const index = remaining.findIndex((candidate) => describesStoredDetail(candidate, detail))
+    if (index === -1) return false
+    remaining.splice(index, 1)
+  }
+  return true
+}
+
+/** Two detail sets carry the exact same canonical members regardless of array or object key order. */
+export function exactAuthorizationDetails(left: AuthorizationDetail[], right: AuthorizationDetail[]) {
+  if (left.length !== right.length) return false
+  const leftEntries = left.map(canonicalJsonValue).sort()
+  const rightEntries = right.map(canonicalJsonValue).sort()
+  return leftEntries.every((value, index) => value === rightEntries[index])
+}
+
 function canonicalJsonValue(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonicalJsonValue).join(',')}]`
   if (value && typeof value === 'object') {

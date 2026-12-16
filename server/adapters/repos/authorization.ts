@@ -1,6 +1,7 @@
 import { conflict } from '@server/domain/errors'
 import type { IdentifierGenerator } from '@server/usecases/identifier-generator'
 import type { AuthorizationRepository, ResourceScopeEntitlementRecord } from '@server/usecases/ports'
+import { currentDetailsDescribeStored, exactAuthorizationDetails } from '@shared/api/authorization-details'
 import { decodeRoleScope, encodeRoleScope } from '@shared/organization-access'
 import { and, asc, count, countDistinct, desc, eq, gt, inArray, isNull, like, notExists, or, sql } from 'drizzle-orm'
 import type { BatchItem } from 'drizzle-orm/batch'
@@ -575,19 +576,11 @@ export function createDrizzleAuthorizationRepository(db: Database, ids: Identifi
     },
 
     async createScopeEntitlement(input, now) {
-      let [existing] = await db
-        .select()
-        .from(resourceScopeEntitlement)
-        .where(activeEquivalentEntitlement(input))
-        .limit(1)
+      let existing = await findEquivalentEntitlement(db, input, now)
       if (!existing) {
         const [inserted] = await db.insert(resourceScopeEntitlement).values(input).onConflictDoNothing().returning()
         if (inserted) return inserted
-        ;[existing] = await db
-          .select()
-          .from(resourceScopeEntitlement)
-          .where(activeEquivalentEntitlement(input))
-          .limit(1)
+        existing = await findEquivalentEntitlement(db, input, now)
         if (!existing) throw new Error('Equivalent active permission was not found after a concurrent grant.')
       }
       if (existing.expiresAt && existing.expiresAt.getTime() <= now.getTime()) {
@@ -601,8 +594,12 @@ export function createDrizzleAuthorizationRepository(db: Database, ids: Identifi
         return input
       }
       const lifetime = strongerLifetime(existing, input)
+      // Only normalize a stale hash when the stored details are exact; an enriched match keeps its stored hash (#284).
       const normalizedHash =
-        existing.authorizationContextHash === input.authorizationContextHash ? null : input.authorizationContextHash
+        existing.authorizationContextHash !== input.authorizationContextHash &&
+        exactAuthorizationDetails(existing.authorizationDetails, input.authorizationDetails)
+          ? input.authorizationContextHash
+          : null
       if (!lifetime && !normalizedHash) return existing
       const [updated] = await db
         .update(resourceScopeEntitlement)
@@ -1058,7 +1055,7 @@ async function resourceKeyWrite<T>(write: () => Promise<T>) {
   }
 }
 
-function activeEquivalentEntitlement(input: ResourceScopeEntitlementRecord) {
+function activeEntitlementCandidates(input: ResourceScopeEntitlementRecord) {
   return and(
     input.userId ? eq(resourceScopeEntitlement.userId, input.userId) : isNull(resourceScopeEntitlement.userId),
     input.applicationId
@@ -1074,12 +1071,33 @@ function activeEquivalentEntitlement(input: ResourceScopeEntitlementRecord) {
     input.connectionId
       ? eq(resourceScopeEntitlement.connectionId, input.connectionId)
       : isNull(resourceScopeEntitlement.connectionId),
-    or(
-      eq(resourceScopeEntitlement.authorizationContextHash, input.authorizationContextHash),
-      sql`${resourceScopeEntitlement.authorizationDetails} = ${JSON.stringify(input.authorizationDetails)}`,
-    ),
     eq(resourceScopeEntitlement.scope, input.scope),
     isNull(resourceScopeEntitlement.endedAt),
+  )
+}
+
+async function findEquivalentEntitlement(db: Database, input: ResourceScopeEntitlementRecord, now: Date) {
+  const candidates = await db
+    .select()
+    .from(resourceScopeEntitlement)
+    .where(activeEntitlementCandidates(input))
+    .orderBy(asc(resourceScopeEntitlement.createdAt), asc(resourceScopeEntitlement.id))
+  const isActive = (candidate: ResourceScopeEntitlementRecord) =>
+    !candidate.expiresAt || candidate.expiresAt.getTime() > now.getTime()
+  const isExact = (candidate: ResourceScopeEntitlementRecord) =>
+    candidate.authorizationContextHash === input.authorizationContextHash ||
+    exactAuthorizationDetails(candidate.authorizationDetails, input.authorizationDetails)
+  return (
+    candidates.find((candidate) => isActive(candidate) && isExact(candidate)) ??
+    candidates.find(
+      (candidate) =>
+        isActive(candidate) && currentDetailsDescribeStored(input.authorizationDetails, candidate.authorizationDetails),
+    ) ??
+    candidates.find(isExact) ??
+    candidates.find((candidate) =>
+      currentDetailsDescribeStored(input.authorizationDetails, candidate.authorizationDetails),
+    ) ??
+    null
   )
 }
 
