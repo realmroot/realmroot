@@ -20,7 +20,7 @@
       "type": "archive",
       "description": "Use Realmroot as the stable Agent identity for private Resources, controller-approved access, Realmroot administration, Agent-attributed Git commits, and authenticated git, gh, or wrangler commands.",
       "url": "/.well-known/agent-skills/realmroot.tar.gz",
-      "digest": "sha256:486a529b90c05694316bb7d9c0b10127e009da4299b265599ab365ccc76e5f39"
+      "digest": "sha256:7d9cb24f066ca3074960ea031c4ace21c0a8c22222811d26d186d226d737dbb0"
     }
   ]
 }
