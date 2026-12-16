@@ -9,6 +9,7 @@ import {
   agentIdentityBinding,
   approvalRequest,
   externalTokenLease,
+  providerCredential,
   resourceScopeEntitlement,
 } from '@server/db/schema'
 import { agentGovernanceAuditRecord } from '@server/usecases/agent-audit'
@@ -1562,6 +1563,155 @@ describe('Agent identity enrollment over real D1', () => {
         .where(eq(resourceScopeEntitlement.agentIdentityId, approved.agent.id)),
     ).toHaveLength(3)
   })
+
+  it('allows retrying with the same target DPoP proof after a concurrent provider refresh while rejecting replay after issuance [spec: agent-identity/external-resource-concurrent-refresh-dpop-retry]', async () => {
+    const seeded = await seedAgent(harness, userId, 'concurrent-refresh')
+    const intent = await createIntent(harness, userId, {
+      name: 'Concurrent Refresh Agent',
+      protocolAgentId: seeded.agentId,
+    })
+    const approved = await approveIntent(harness, ownerCookie, intent.id)
+    const active = await harness.deps.agentIdentities.findActiveBindingByProtocolAgent(seeded.agentId)
+    if (!active) throw new Error('Approved Agent identity binding was not persisted.')
+    const principal = {
+      issuer: approved.agent.issuer,
+      subject: approved.agent.subject,
+      identityId: approved.agent.id,
+      protocolAgentId: seeded.agentId,
+      hostId: seeded.hostId,
+      identity: active.identity,
+      binding: active.binding,
+    }
+    const authorizationServer = fakeContextAuthorizationServer()
+    harness.deps.externalHttp.fetch = authorizationServer.fetch
+    const connector = await harness.deps.connectors.create(contextConnector())
+    const created = await harness.request('/api/resource-servers', {
+      method: 'POST',
+      headers: jsonHeaders(adminCookie),
+      body: JSON.stringify({
+        identifier: 'concurrent-refresh-projects-api',
+        resourceUrl: 'https://projects.example.com/api',
+        authorizationModel: 'external',
+        connectorId: connector.id,
+        ownerOrganizationId: platformOrganizationId,
+        authorizationDetails: [{ type: 'project_access', actions: ['read'] }],
+      }),
+    })
+    expect(created.status, await created.clone().text()).toBe(201)
+    const resource = (await created.json()) as { id: string }
+    authorizationServer.grant(['project-1'])
+    const connect = await harness.request('/api/account/account-connections', {
+      method: 'POST',
+      headers: jsonHeaders(ownerCookie),
+      body: JSON.stringify({
+        context: 'resource',
+        apiResourceId: resource.id,
+        owner: { type: 'user' },
+        scopes: ['projects:read'],
+      }),
+    })
+    expect(connect.status, await connect.clone().text()).toBe(201)
+    await completeConnection(harness, ((await connect.json()) as { authorizationUrl: string }).authorizationUrl)
+    const detail = authorizationServer.detail('project-1')
+    const accessRequest = await createAccessRequest(
+      harness.deps,
+      {
+        resourceServerId: resource.id,
+        scopes: ['projects:read'],
+        authorizationDetails: [detail],
+        reason: 'Concurrent refresh retry check',
+      },
+      principal,
+      'http://localhost',
+    )
+    const decision = await harness.request(`/api/account/access-requests/${accessRequest.id}/decision`, {
+      method: 'PUT',
+      headers: jsonHeaders(ownerCookie),
+      body: JSON.stringify({ decision: 'approve', mode: 'persistent', authorizationDetails: [detail] }),
+    })
+    expect(decision.status, await decision.clone().text()).toBe(200)
+
+    // Expire the stored provider credential so the next token issuance claims a provider refresh.
+    await harness.db.update(providerCredential).set({ credentialExpiresAt: new Date(0) })
+
+    const tokenUrl = `http://localhost/api/access-requests/${accessRequest.id}/credentials`
+    const firstProof = await createDpopProof('POST', 'https://projects.example.com/token', 'concurrent-proof-1')
+    const secondProof = await createDpopProof('POST', 'https://projects.example.com/token', 'concurrent-proof-2')
+
+    const hold = authorizationServer.holdNextRefresh()
+    const firstRequest = createAccessRequestCredential(
+      harness.deps,
+      accessRequest.id,
+      firstProof.compact,
+      tokenUrl,
+      principal,
+      harness.agentTokenSigner,
+    )
+    await hold.started
+
+    await expect(
+      createAccessRequestCredential(
+        harness.deps,
+        accessRequest.id,
+        secondProof.compact,
+        tokenUrl,
+        principal,
+        harness.agentTokenSigner,
+      ),
+    ).rejects.toMatchObject({ status: 503, error: 'temporarily_unavailable' })
+
+    hold.release()
+    await expect(firstRequest).resolves.toMatchObject({ tokenType: 'DPoP', scopes: ['projects:read'] })
+
+    // Retrying with the exact same proof after the concurrent refresh completes succeeds.
+    await expect(
+      createAccessRequestCredential(
+        harness.deps,
+        accessRequest.id,
+        secondProof.compact,
+        tokenUrl,
+        principal,
+        harness.agentTokenSigner,
+      ),
+    ).resolves.toMatchObject({ tokenType: 'DPoP', scopes: ['projects:read'] })
+
+    // Replaying that proof once a token was issued is still rejected.
+    await expect(
+      createAccessRequestCredential(
+        harness.deps,
+        accessRequest.id,
+        secondProof.compact,
+        tokenUrl,
+        principal,
+        harness.agentTokenSigner,
+      ),
+    ).rejects.toMatchObject({ status: 400, message: 'DPoP proof was already used.' })
+
+    // Two concurrent requests carrying the same target proof cannot both succeed.
+    const sharedProof = await createDpopProof('POST', 'https://projects.example.com/token', 'concurrent-shared-proof')
+    const results = await Promise.allSettled([
+      createAccessRequestCredential(
+        harness.deps,
+        accessRequest.id,
+        sharedProof.compact,
+        tokenUrl,
+        principal,
+        harness.agentTokenSigner,
+      ),
+      createAccessRequestCredential(
+        harness.deps,
+        accessRequest.id,
+        sharedProof.compact,
+        tokenUrl,
+        principal,
+        harness.agentTokenSigner,
+      ),
+    ])
+    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1)
+    expect(results.filter((result) => result.status === 'rejected')).toMatchObject([
+      { status: 'rejected', reason: { status: 400, message: 'DPoP proof was already used.' } },
+    ])
+  })
 })
 
 function resourceOpenApiFetch(resourceUrl: string, scope: string) {
@@ -1659,6 +1809,8 @@ async function completeConnection(harness: Harness, authorizationUrl: string) {
 function fakeContextAuthorizationServer() {
   let granted: string[] = []
   let enrichment: Record<string, string> = {}
+  let issuedTokens = 0
+  let refreshGate: { started: () => void; wait: Promise<void> } | null = null
   const detail = (identifier: string) => ({
     type: 'project_access',
     identifier,
@@ -1677,12 +1829,19 @@ function fakeContextAuthorizationServer() {
     }
     if (url.pathname === '/token') {
       const form = new URLSearchParams(await request.text())
+      if (form.get('grant_type') === 'refresh_token' && refreshGate) {
+        const activeGate = refreshGate
+        refreshGate = null
+        activeGate.started()
+        await activeGate.wait
+      }
       if (form.get('grant_type') === 'urn:ietf:params:oauth:grant-type:jwt-bearer') {
         return Response.json({ access_token: 'actor-token', token_type: 'Bearer', expires_in: 300 })
       }
       if (form.get('grant_type') === 'urn:ietf:params:oauth:grant-type:token-exchange') {
+        issuedTokens += 1
         return Response.json({
-          access_token: 'target-token',
+          access_token: `target-token-${issuedTokens}`,
           token_type: 'DPoP',
           expires_in: 300,
           scope: form.get('scope'),
@@ -1709,6 +1868,18 @@ function fakeContextAuthorizationServer() {
     },
     enrich(members: Record<string, string>) {
       enrichment = members
+    },
+    holdNextRefresh() {
+      let notifyStarted!: () => void
+      let release!: () => void
+      const started = new Promise<void>((resolve) => {
+        notifyStarted = resolve
+      })
+      const wait = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      refreshGate = { started: notifyStarted, wait }
+      return { started, release }
     },
   }
 }

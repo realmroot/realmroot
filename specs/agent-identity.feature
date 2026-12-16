@@ -535,6 +535,15 @@ Feature: Agent identity and delegated API authorization
       Then Realmroot reuses the approved grant without a new approval
       And issues the token and records its lease against that grant
 
+    @entrypoint:agent-protocol @journey:external-resource-concurrent-refresh-dpop-retry @proof:integration
+    Scenario: Retrying a credential request after a concurrent provider refresh reuses its target DPoP proof safely
+      Given an Agent holds an approved external API resource grant whose provider credential needs refresh
+      When two credential requests arrive concurrently with distinct target DPoP proofs
+      Then the second request fails with a retryable temporarily_unavailable error without consuming its target DPoP proof
+      When the client retries that request with the same target DPoP proof after the refresh finishes
+      Then Realmroot issues the target DPoP access token
+      But replaying that target DPoP proof after issuance is rejected as already used
+
     @entrypoint:product-ui @journey:external-resource-rich-authorization-reauthorization @proof:unit
     Scenario: Reauthorization removes stale contextual authority without changing non-RAR resources
       Given an existing external resource account has active contextual Agent grants

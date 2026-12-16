@@ -60,7 +60,7 @@ import {
 import { realmrootManagementScopes } from '@shared/scope-registry'
 import { refreshResourceScopeRegistry } from './authorization'
 import { ensureDynamicConnectorScopes, refreshDynamicConnectorMetadata } from './connectors'
-import { validateDpopTokenProof } from './dpop'
+import { consumeDpopTokenProof, validateDpopTokenProof, verifyDpopTokenProof } from './dpop'
 import { organizationUserHasScope } from './organization-membership-scopes'
 import { validateRequestedScopes } from './resource-openapi'
 import { resourceScopeEntitlementLifecycle, userEffectiveResourceScopes } from './resource-scope-entitlements'
@@ -1808,7 +1808,7 @@ export async function issueTargetAccessToken(
   assertScopeSubset(request.scopes, contextualScopes ?? connection.grantedScopes, 'connected account')
   assertAuthorizationDetailsSelection(resource, connection, request.authorizationDetails)
   assertAuthorizationDetailsSubset(request.authorizationDetails, connection.authorizationDetails, 'connected account')
-  const confirmationJkt = await validateDpopTokenProof(deps, dpopProof, authorization.tokenEndpoint)
+  const verifiedProof = await verifyDpopTokenProof(dpopProof, authorization.tokenEndpoint)
   const nowSeconds = Math.floor(Date.now() / 1000)
   const agentAssertion = await signer.sign(
     {
@@ -1838,6 +1838,8 @@ export async function issueTargetAccessToken(
   ])
   const subjectToken = subject.accessToken
   const actorToken = requiredString(actorGrant, 'access_token', 'RFC 7523 JWT bearer grant response')
+  await consumeDpopTokenProof(deps, verifiedProof)
+  const confirmationJkt = verifiedProof.confirmationJkt
   const tokenResponse = await postFormResponse(
     deps,
     authorization.tokenEndpoint,

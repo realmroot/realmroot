@@ -1,5 +1,10 @@
 import { createTestDeps } from '@server/http/test-deps'
-import { validateDpopResourceProof, validateDpopTokenProof } from '@server/usecases/dpop'
+import {
+  consumeDpopTokenProof,
+  validateDpopResourceProof,
+  validateDpopTokenProof,
+  verifyDpopTokenProof,
+} from '@server/usecases/dpop'
 import { calculateJwkThumbprint, exportJWK, generateKeyPair, type JWK, SignJWT } from 'jose'
 import { describe, expect, it, vi } from 'vitest'
 
@@ -168,6 +173,23 @@ describe('DPoP proof validation', () => {
         confirmationJkt: thumbprint,
       }),
     ).rejects.toThrow('already used')
+  })
+
+  it('verifies token proofs without consuming jti and enforces freshness on deferred consumption', async () => {
+    const deps = createTestDeps()
+    const key = await proofKey()
+    const thumbprint = await calculateJwkThumbprint(key.publicJwk)
+    const nowSeconds = Math.floor(Date.now() / 1000)
+    const proof = await signProof(key, { htm: 'POST', htu: endpoint, iat: nowSeconds })
+
+    const verified = await verifyDpopTokenProof(proof, endpoint)
+    expect(verified.confirmationJkt).toBe(thumbprint)
+    expect(deps.agentTokens.consumeDpopJti).not.toHaveBeenCalled()
+
+    await expect(consumeDpopTokenProof(deps, verified)).resolves.toBeUndefined()
+    expect(deps.agentTokens.consumeDpopJti).toHaveBeenCalledTimes(1)
+
+    await expect(consumeDpopTokenProof(deps, { ...verified, iat: nowSeconds - 301 })).rejects.toThrow('time window')
   })
 })
 

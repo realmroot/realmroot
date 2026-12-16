@@ -2,7 +2,14 @@ import { badRequest, unauthorized } from '@server/domain/errors'
 import type { Deps } from '@server/usecases/deps'
 import { calculateJwkThumbprint, compactVerify, decodeProtectedHeader, importJWK, type JWK } from 'jose'
 
-export async function validateDpopTokenProof(deps: Deps, proof: string, tokenEndpoint: string) {
+export interface VerifiedDpopTokenProof {
+  confirmationJkt: string
+  jtiHash: string
+  iat: number
+  expiresAt: Date
+}
+
+export async function verifyDpopTokenProof(proof: string, tokenEndpoint: string): Promise<VerifiedDpopTokenProof> {
   const { header, payload } = await verifyDpopProof(proof)
   const target = new URL(tokenEndpoint)
   target.hash = ''
@@ -10,9 +17,31 @@ export async function validateDpopTokenProof(deps: Deps, proof: string, tokenEnd
   if (payload.htm !== 'POST' || payload.htu !== target.toString() || typeof payload.jti !== 'string') {
     throw badRequest('DPoP proof is not bound to the target token endpoint.')
   }
-  const thumbprint = await calculateJwkThumbprint(header.jwk as JWK)
-  await consumeProof(deps, payload, thumbprint)
-  return thumbprint
+  const { jtiHash, iat, expiresAt } = await validateProofFreshness(payload)
+  const confirmationJkt = await calculateJwkThumbprint(header.jwk as JWK)
+  return { confirmationJkt, jtiHash, iat, expiresAt }
+}
+
+export async function consumeDpopTokenProof(deps: Deps, verified: VerifiedDpopTokenProof) {
+  if (Math.abs(Date.now() / 1000 - verified.iat) > 300) {
+    throw badRequest('DPoP proof is outside the accepted time window.')
+  }
+  if (
+    !(await deps.agentTokens.consumeDpopJti({
+      jtiHash: verified.jtiHash,
+      keyThumbprint: verified.confirmationJkt,
+      expiresAt: verified.expiresAt,
+      createdAt: new Date(),
+    }))
+  ) {
+    throw badRequest('DPoP proof was already used.')
+  }
+}
+
+export async function validateDpopTokenProof(deps: Deps, proof: string, tokenEndpoint: string) {
+  const verified = await verifyDpopTokenProof(proof, tokenEndpoint)
+  await consumeDpopTokenProof(deps, verified)
+  return verified.confirmationJkt
 }
 
 export async function validateDpopResourceProof(
@@ -66,21 +95,21 @@ async function verifyDpopProof(proof: string) {
   }
 }
 
-async function consumeProof(deps: Deps, payload: Record<string, unknown>, keyThumbprint: string) {
+async function validateProofFreshness(payload: Record<string, unknown>) {
   if (typeof payload.jti !== 'string') throw badRequest('DPoP proof has no JWT identifier.')
   if (typeof payload.iat !== 'number' || Math.abs(Date.now() / 1000 - payload.iat) > 300) {
     throw badRequest('DPoP proof is outside the accepted time window.')
   }
-  if (
-    !(await deps.agentTokens.consumeDpopJti({
-      jtiHash: await sha256(payload.jti),
-      keyThumbprint,
-      expiresAt: new Date((payload.iat + 300) * 1000),
-      createdAt: new Date(),
-    }))
-  ) {
-    throw badRequest('DPoP proof was already used.')
+  return {
+    jtiHash: await sha256(payload.jti),
+    iat: payload.iat,
+    expiresAt: new Date((payload.iat + 300) * 1000),
   }
+}
+
+async function consumeProof(deps: Deps, payload: Record<string, unknown>, keyThumbprint: string) {
+  const verified = await validateProofFreshness(payload)
+  await consumeDpopTokenProof(deps, { ...verified, confirmationJkt: keyThumbprint })
 }
 
 async function sha256(value: string) {
