@@ -3462,6 +3462,95 @@ describe('external API resource authorization', () => {
     await expect(issue()).resolves.toMatchObject({ authorizationDetails: legacyAuthorizationDetails })
   })
 
+  it('does not consume the target DPoP proof when provider refresh fails retryably, and consumes it once before token exchange', async () => {
+    const deps = createTestDeps()
+    authorizationDeps(deps)
+    const grant = grantRecord()
+    const request = { ...requestRecord(), status: 'approved' as const }
+    const expiredConnection = connectionWithCredential(connectionRecord(), {
+      credentialExpiresAt: new Date(0),
+    })
+    const freshConnection = connectionWithCredential(connectionRecord(), {
+      credentialExpiresAt: new Date(Date.now() + 3_600_000),
+    })
+    const consumedJtis = new Set<string>()
+    vi.mocked(deps.authorization.findResource).mockResolvedValue(resource())
+    vi.mocked(deps.agentIdentities.findIdentity).mockResolvedValue(identityAggregate())
+    vi.mocked(deps.externalResources.findEntitlement).mockResolvedValue(grant)
+    vi.mocked(deps.externalResources.listActiveEntitlementsByAgent).mockResolvedValue([grant])
+    vi.mocked(deps.externalResources.findAccessRequest).mockResolvedValue(request)
+    vi.mocked(deps.externalResources.findConnection).mockResolvedValue(expiredConnection)
+    vi.mocked(deps.agentTokens.consumeDpopJti).mockImplementation(async ({ jtiHash }) => {
+      if (consumedJtis.has(jtiHash)) return false
+      consumedJtis.add(jtiHash)
+      return true
+    })
+    let tokenExchangeCalls = 0
+    vi.mocked(deps.externalHttp.fetch).mockImplementation(async (outbound) => {
+      const form = new URLSearchParams(await outbound.text())
+      if (form.get('grant_type') === 'refresh_token') {
+        return Response.json({
+          access_token: 'refreshed-subject-token',
+          refresh_token: 'rotated-refresh-token',
+          token_type: 'Bearer',
+          expires_in: 300,
+        })
+      }
+      if (form.get('grant_type') === 'urn:ietf:params:oauth:grant-type:jwt-bearer') {
+        return Response.json({ access_token: 'actor-token', token_type: 'Bearer', expires_in: 300 })
+      }
+      tokenExchangeCalls += 1
+      return Response.json({
+        access_token: 'target-token',
+        token_type: 'DPoP',
+        expires_in: 300,
+        scope: 'projects:read',
+      })
+    })
+    const signer = { issuer: principal().issuer, sign: vi.fn().mockResolvedValue('agent-assertion') }
+    const credentialUrl = 'https://auth.example.com/api/agent/access-requests/request-1/credentials'
+
+    // Invalid proofs still fail before touching provider refresh locks or external endpoints.
+    await expect(
+      issueTargetAccessToken(deps, grant.id, 'not-a-jwt', credentialUrl, principal(), signer),
+    ).rejects.toThrow('DPoP proof is malformed.')
+    expect(deps.externalResources.claimProviderCredentialRefresh).not.toHaveBeenCalled()
+    expect(deps.externalHttp.fetch).not.toHaveBeenCalled()
+
+    const proof = await createDpopProof('https://projects.example.com/token')
+
+    // Case 1: Concurrent refresh claim fails with 503 -> proof jti is NOT consumed.
+    vi.mocked(deps.externalResources.claimProviderCredentialRefresh).mockResolvedValueOnce(false)
+    await expect(
+      issueTargetAccessToken(deps, grant.id, proof, credentialUrl, principal(), signer),
+    ).rejects.toMatchObject({ status: 503, error: 'temporarily_unavailable' })
+    expect(deps.agentTokens.consumeDpopJti).not.toHaveBeenCalled()
+    expect(tokenExchangeCalls).toBe(0)
+
+    // Case 2: Concurrent refresh completion race fails with 503 -> proof jti is STILL not consumed.
+    vi.mocked(deps.externalResources.claimProviderCredentialRefresh).mockResolvedValueOnce(true)
+    vi.mocked(deps.externalResources.completeProviderCredentialRefresh).mockResolvedValueOnce(null)
+    await expect(
+      issueTargetAccessToken(deps, grant.id, proof, credentialUrl, principal(), signer),
+    ).rejects.toMatchObject({ status: 503, error: 'temporarily_unavailable' })
+    expect(deps.agentTokens.consumeDpopJti).not.toHaveBeenCalled()
+    expect(tokenExchangeCalls).toBe(0)
+
+    // Retry with the exact same proof after refresh completes -> succeeds and records jti once.
+    vi.mocked(deps.externalResources.findConnection).mockResolvedValue(freshConnection)
+    await expect(
+      issueTargetAccessToken(deps, grant.id, proof, credentialUrl, principal(), signer),
+    ).resolves.toMatchObject({ accessToken: 'target-token', tokenType: 'DPoP' })
+    expect(deps.agentTokens.consumeDpopJti).toHaveBeenCalledTimes(1)
+    expect(tokenExchangeCalls).toBe(1)
+
+    // Replaying the same proof after issuance fails with 400 before token exchange is called again.
+    await expect(
+      issueTargetAccessToken(deps, grant.id, proof, credentialUrl, principal(), signer),
+    ).rejects.toMatchObject({ status: 400, message: 'DPoP proof was already used.' })
+    expect(tokenExchangeCalls).toBe(1)
+  })
+
   it('[spec: agent-identity/external-resource-enriched-authorization-details] keeps a grant when the authorization server adds members to its Context', async () => {
     const deps = createTestDeps()
     authorizationDeps(deps)
